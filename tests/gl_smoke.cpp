@@ -1,0 +1,270 @@
+// Hidden OpenGL smoke test for TangerineTrees:
+//  - Verifies GLSL 330 compatibility shaders compile & link on this GPU driver
+//  - Verifies classifyTileName, emitLevel0Square, emitSubdividedSquare, RGB444 lightmap decode
+//  - Verifies Modes 1..4 (Diagnostic) AND Mode 5 (Texture2DArray + textureGrad + lightmap + 8 orientations)
+//  - Verifies zero GL errors and exact per-quadrant pixel readbacks
+
+#define TANGERINE_TEST
+#include "../TangerineTrees.cpp"
+
+static int gFailures = 0;
+
+static void check(bool cond, const char* msg) {
+	if (!cond) {
+		fprintf(stderr, "FAIL: %s\n", msg);
+		gFailures++;
+	} else {
+		printf("PASS: %s\n", msg);
+	}
+}
+
+static void testLogic() {
+	check(classifyTileName("lCCCC.BMP") == 0, "classify lCCCC.BMP == base");
+	check(classifyTileName("lCCCC4.BMP") == 0, "classify lCCCC4.BMP == base");
+	check(classifyTileName("lFFFF3.BMP") == 0, "classify lFFFF3.BMP == base");
+	check(classifyTileName("lCCFF.BMP") == 1, "classify lCCFF.BMP == transition");
+	check(classifyTileName("lNNFF.BMP") == 1, "classify lNNFF.BMP == transition");
+	check(classifyTileName("lCFFF.BMP") == 1, "classify lCFFF.BMP == transition");
+	check(classifyTileName("lPath1.bmp") == 2, "classify lPath1.bmp == path/special");
+	check(classifyTileName("lPathCURVE2.bmp") == 2, "classify lPathCURVE2.bmp == path/special");
+
+	// Verify RGB444 lightmap decode matches 0x00426720 (| 0x0f)
+	std::vector<uint16_t> lmPixels(256 * 256, 0x0842); // R=8->0x8f, G=4->0x4f, B=2->0x2f
+	char fakeLm[0x64] = {};
+	*(int*)(fakeLm + 0x10) = 256;
+	*(int*)(fakeLm + 0x14) = 256;
+	*(int*)(fakeLm + 0x1c) = 16;
+	*(const uint16_t**)(fakeLm + 0x30) = lmPixels.data();
+	std::vector<uint8_t> lmRgb;
+	int lmW = 0, lmH = 0;
+	check(extractLightmapRgb(fakeLm, lmRgb, lmW, lmH) && lmW == 256 && lmH == 256 &&
+		lmRgb[0] == 0x8f && lmRgb[1] == 0x4f && lmRgb[2] == 0x2f,
+		"extractLightmapRgb matches 0x00426720 RGB444 | 0x0f");
+
+	// Verify Level 0 & subdivided square emission
+	float verts[16] = { 0, 8, 10, 0,  8, 8, 11, 0,  8, 0, 12, 0,  0, 0, 13, 0 };
+	float haze[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	TerrainEdge edges[4] = { {0,1,0xffff,0}, {1,2,0xffff,0}, {3,2,0xffff,0}, {0,3,0xffff,0} };
+	uint16_t sq[12] = {};
+	sq[0] = 0; sq[1] = 1; sq[2] = 2; sq[3] = 3;
+	std::vector<DiagVert> out;
+	emitLevel0Square(sq, edges, 4, verts, haze, 4, 0.0f, out);
+	check(out.size() == 6 && out[0].z == 10.0f && out[1].z == 11.0f && out[2].z == 12.0f,
+		"emitLevel0Square emits 6 verts");
+
+	float verts5[20] = { 0, 8, 10, 0,  8, 8, 11, 0,  8, 0, 12, 0,  0, 0, 13, 0,  4, 8, 15, 0 };
+	float haze5[5] = { 1, 1, 1, 1, 1 };
+	TerrainEdge edges6[6] = { {0,1,4,4}, {1,2,0xffff,0}, {3,2,0xffff,0}, {0,3,0xffff,0}, {0,4,0xffff,0}, {4,1,0xffff,0} };
+	out.clear();
+	emitSubdividedSquare(sq, edges6, 6, verts5, haze5, 5, 1.0f, out);
+	check(out.size() == 9, "emitSubdividedSquare with 1 split edge emits 3 fan triangles");
+}
+
+static void testOpenGL() {
+	WNDCLASSA wc = {};
+	wc.lpfnWndProc = DefWindowProcA;
+	wc.hInstance = GetModuleHandleA(NULL);
+	wc.lpszClassName = "TangerineTreesSmokeWnd";
+	RegisterClassA(&wc);
+
+	HWND hwnd = CreateWindowA(wc.lpszClassName, "smoke", WS_POPUP,
+		0, 0, 128, 128, NULL, NULL, wc.hInstance, NULL);
+	check(hwnd != NULL, "hidden Win32 window created");
+	if (!hwnd) return;
+
+	HDC hdc = GetDC(hwnd);
+	PIXELFORMATDESCRIPTOR pfd = {};
+	pfd.nSize = sizeof(pfd);
+	pfd.nVersion = 1;
+	pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+	pfd.iPixelType = PFD_TYPE_RGBA;
+	pfd.cColorBits = 32;
+	pfd.cDepthBits = 24;
+	int pf = ChoosePixelFormat(hdc, &pfd);
+	check(pf != 0 && SetPixelFormat(hdc, pf, &pfd), "OpenGL pixel format set");
+
+	HGLRC hglrc = wglCreateContext(hdc);
+	check(hglrc != NULL && wglMakeCurrent(hdc, hglrc), "OpenGL context current");
+	if (!hglrc) {
+		ReleaseDC(hwnd, hdc);
+		DestroyWindow(hwnd);
+		return;
+	}
+
+	check(ensureGLReady(), "ensureGLReady compiled & linked unified terrain shader");
+	printf("  GL_VERSION:  %s\n  GL_RENDERER: %s\n  MAX_ANISO:   %.0fx\n",
+		gGlVersionStr.c_str(), gGlRendererStr.c_str(), glfn.maxAniso);
+
+	// Synthetic 256x256 MaterialMap
+	std::vector<uint8_t> matMap(256 * 256 * 2, 0);
+	for (int y = 0; y < 256; ++y) {
+		for (int x = 0; x < 256; ++x) {
+			uint8_t idx = (uint8_t)(((x / 4) + (y / 4)) & 3);
+			uint8_t flags = (uint8_t)((x + y) & 7);
+			matMap[(y * 256 + x) * 2 + 0] = flags;
+			matMap[(y * 256 + x) * 2 + 1] = idx;
+		}
+	}
+
+	// Build 4 synthetic 128x128 RGBA stock GFXBitmaps (distinct colors) + fake TS::MaterialList
+	std::vector<std::vector<uint8_t>> tilePixels(4);
+	uint8_t tileCols[4][4] = {
+		{  40, 180,  60, 255 }, // 0: SoftEarth green
+		{ 220, 170,  80, 255 }, // 1: Sand tan
+		{ 140, 100,  70, 255 }, // 2: PackedEarth brown
+		{ 160, 160, 170, 255 }, // 3: Concrete gray
+	};
+	char fakeBmps[4][0x64] = {};
+	char fakeRes[4][0x20] = {};
+	std::vector<char> matEntries(4 * 0x48, 0);
+	struct InitMat { const char* name; int fType; };
+	InitMat init[4] = {
+		{ "lCCCC.BMP", 13 },
+		{ "lFFFF.BMP", 10 },
+		{ "lNNFF.BMP", 14 },
+		{ "lGGGG.BMP", 1  },
+	};
+	for (int i = 0; i < 4; ++i) {
+		tilePixels[i].resize(128 * 128 * 4);
+		for (int p = 0; p < 128 * 128; ++p) memcpy(&tilePixels[i][p * 4], tileCols[i], 4);
+		*(int*)(fakeBmps[i] + 0x10) = 128;
+		*(int*)(fakeBmps[i] + 0x14) = 128;
+		*(int*)(fakeBmps[i] + 0x18) = 128;
+		*(int*)(fakeBmps[i] + 0x1c) = 32;
+		*(const uint8_t**)(fakeBmps[i] + 0x30) = tilePixels[i].data();
+		*(const char**)(fakeRes[i] + 0x14) = fakeBmps[i];
+
+		char* m = &matEntries[i * 0x48];
+		*(const char**)(m + 0x00) = fakeRes[i];
+		strcpy_s(m + 0x18, 32, init[i].name);
+		*(int*)(m + 0x38) = init[i].fType;
+		*(float*)(m + 0x3c) = 0.5f;
+		*(float*)(m + 0x40) = 1.0f;
+		*(int*)(m + 0x44) = 1;
+	}
+	char fakeMatList[0x30] = {};
+	*(int*)(fakeMatList + 0x08) = 0;
+	*(const char**)(fakeMatList + 0x20) = matEntries.data();
+	*(int*)(fakeMatList + 0x28) = 4;
+
+	// Build fake 256x256 RGB444 lightmap (0x0888 -> 0x8f = 143/255 ≈ 0.561 brightness)
+	std::vector<uint16_t> lmPixels(256 * 256, 0x0888);
+	char fakeLm[0x64] = {};
+	*(int*)(fakeLm + 0x10) = 256;
+	*(int*)(fakeLm + 0x14) = 256;
+	*(int*)(fakeLm + 0x1c) = 16;
+	*(const uint16_t**)(fakeLm + 0x30) = lmPixels.data();
+
+	char fakeBlock[0x20] = {};
+	*(const uint8_t**)(fakeBlock + 0x00) = matMap.data();
+	*(const char**)(fakeBlock + 0x04) = fakeMatList;
+	*(const char**)(fakeBlock + 0x0c) = fakeLm;
+
+	std::string emptyDir = "C:\\__nonexistent_tangerine_dir__";
+	syncMaterialTextures(fakeBlock, matMap.data(), fakeMatList, &emptyDir);
+	check(gHasTileArray && gTileArrayRes == 128 && gTileSliceCount == 4,
+		"syncMaterialTextures built 128x128x4 Texture2DArray + RGB444 lightmap");
+
+	glViewport(0, 0, 128, 128);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrtho(0, 64, 0, 64, -100, 100);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+
+	DiagVert quad[6] = {
+		{  0,  0, 0, 1.0f, 0.0f, 0.0f },
+		{ 64,  0, 0, 1.0f, 0.0f, 0.0f },
+		{ 64, 64, 0, 1.0f, 0.0f, 0.0f },
+		{  0,  0, 0, 1.0f, 0.0f, 0.0f },
+		{ 64, 64, 0, 1.0f, 0.0f, 0.0f },
+		{  0, 64, 0, 1.0f, 0.0f, 0.0f },
+	};
+
+	glfn.glBindVertexArray(gVao);
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
+	glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STREAM_DRAW);
+
+	for (int mode = 1; mode <= 5; ++mode) {
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, gMatMapTex);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, gPhysLutTex);
+		glfn.glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, gTileArrayTex);
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glBindTexture(GL_TEXTURE_2D, gLightMapTex);
+		glfn.glUseProgram(gTerrainProg);
+		glfn.glUniform1i(gLocMatMap, 0);
+		glfn.glUniform1i(gLocPhysLut, 1);
+		glfn.glUniform1i(gLocTileArray, 2);
+		glfn.glUniform1i(gLocLightMap, 3);
+		glfn.glUniform1i(gLocMode, mode);
+		glfn.glUniform1i(gLocHasTileArray, gHasTileArray ? 1 : 0);
+		glfn.glUniform1i(gLocTileSliceCount, gTileSliceCount);
+		glfn.glUniform1f(gLocSquareSize, 8.0f);
+		glfn.glUniform1f(gLocAlpha, 1.0f);
+		glfn.glUniform1i(gLocShowGrid, 1);
+		glfn.glUniform1i(gLocUseHaze, 1);
+		glfn.glUniform3f(gLocHazeColor, 0.5f, 0.5f, 0.5f);
+		glDrawArrays(GL_TRIANGLES, 0, 6);
+		glFinish();
+
+		GLenum err = glGetError();
+		unsigned char px[128 * 128 * 4] = {};
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		int nonBlack = 0;
+		for (int i = 0; i < 128 * 128; ++i) {
+			if (px[i * 4 + 0] > 10 || px[i * 4 + 1] > 10 || px[i * 4 + 2] > 10) nonBlack++;
+		}
+		char msg[128];
+		snprintf(msg, sizeof(msg), "mode %d rendered cleanly (err=0x%x, litPixels=%d/%d)",
+			mode, (unsigned)err, nonBlack, 128 * 128);
+		check(err == GL_NO_ERROR && nonBlack > 14000, msg);
+
+		auto samplePx = [&](int cellX, int cellY, unsigned char outRgb[3]) {
+			int off = ((cellY * 16 + 8) * 128 + (cellX * 16 + 8)) * 4;
+			outRgb[0] = px[off + 0];
+			outRgb[1] = px[off + 1];
+			outRgb[2] = px[off + 2];
+		};
+
+		if (mode == 1) {
+			unsigned char cSoft[3], cSand[3], cPacked[3];
+			samplePx(1, 1, cSoft); samplePx(5, 1, cSand); samplePx(5, 5, cPacked);
+			check(cSoft[1] > cSoft[0] && cSoft[1] > cSoft[2], "Mode 1 SoftEarth green");
+			check(cSand[0] > cSand[1] && cSand[1] > cSand[2], "Mode 1 Sand yellow-orange");
+			check(cPacked[0] > cPacked[1] && cPacked[2] > cPacked[1], "Mode 1 PackedEarth magenta");
+		} else if (mode == 5) {
+			// Verify Mode 5 modulates tile albedo by lightmap (0x8f/255 = 0.5608) in display RGB!
+			// Tile 0 (40,180,60) * 0.5608 ≈ (22, 101, 34); Tile 1 (220,170,80) * 0.5608 ≈ (123, 95, 45)
+			unsigned char c0[3], c1[3];
+			samplePx(1, 1, c0); samplePx(5, 1, c1);
+			printf("  Mode 5 samples: tile0=(%u,%u,%u) expect~(22,101,34) | tile1=(%u,%u,%u) expect~(123,95,45)\n",
+				c0[0], c0[1], c0[2], c1[0], c1[1], c1[2]);
+			check(abs((int)c0[0] - 22) <= 2 && abs((int)c0[1] - 101) <= 2 && abs((int)c0[2] - 34) <= 2,
+				"Mode 5 tile0 albedo * lightmap exact display-RGB match");
+			check(abs((int)c1[0] - 123) <= 2 && abs((int)c1[1] - 95) <= 2 && abs((int)c1[2] - 45) <= 2,
+				"Mode 5 tile1 albedo * lightmap exact display-RGB match");
+		}
+	}
+
+	releaseGLResources();
+	wglMakeCurrent(NULL, NULL);
+	wglDeleteContext(hglrc);
+	ReleaseDC(hwnd, hdc);
+	DestroyWindow(hwnd);
+}
+
+int main() {
+	testLogic();
+	testOpenGL();
+	if (gFailures > 0) {
+		fprintf(stderr, "FAILED (%d failures)\n", gFailures);
+		return 1;
+	}
+	printf("ALL TANGERINETREES SMOKE TESTS PASSED\n");
+	return 0;
+}

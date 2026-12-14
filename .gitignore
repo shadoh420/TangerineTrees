@@ -1,0 +1,7 @@
+Release/
+*.dll
+*.exp
+*.lib
+*.obj
+*.pdb
+TangerineTrees_materials.txt
