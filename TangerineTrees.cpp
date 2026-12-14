@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.3 — Step 1 Diagnostics + Step 2 Remaster + Step 3 World Detail + Step 4 Normal/PBR Lighting):
+// Features (v0.5.0 — Diagnostics + Remaster + World Detail + Normal/PBR Lighting + Hardened Lifecycle):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -35,6 +35,9 @@
 //  TangerineTrees::SetOcclusion(0..2)
 //  TangerineTrees::SetSkyAmbient(0..1)
 //  TangerineTrees::SetWorldHaze(0|1)
+//  TangerineTrees::SetFacets(0..2)
+//  TangerineTrees::SetEdges(0..2)
+//  TangerineTrees::SetPolyGrid(0..2)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Bench([frames], [label])
 //  TangerineTrees::Reload()
@@ -46,6 +49,8 @@
 #include <wincodec.h>
 #include <gl/GL.h>
 #include <ctype.h>
+#include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -61,7 +66,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.4.0-sky-atmo";
+static const char* VERSION = "0.5.0";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -89,12 +94,63 @@ static const SetHazeColorFn setSurfaceHazeColor = (SetHazeColorFn)SET_HAZE_COLOR
 
 static HMODULE gDllModule = NULL;
 
+static bool isReadableMemoryRange(const void* addr, size_t len) {
+	if (!addr || len == 0) return false;
+	const uintptr_t start = (uintptr_t)addr;
+	if (start + len < start) return false;
+	uintptr_t cur = start;
+	const uintptr_t end = start + len;
+	while (cur < end) {
+		MEMORY_BASIC_INFORMATION mbi;
+		if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+		if (mbi.State != MEM_COMMIT) return false;
+		const DWORD prot = mbi.Protect & 0xFFu;
+		if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+		const bool readable = (prot == PAGE_READONLY || prot == PAGE_READWRITE ||
+			prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READ ||
+			prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+		if (!readable) return false;
+		const uintptr_t regEnd = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+		if (regEnd <= cur) return false;
+		cur = regEnd;
+	}
+	return true;
+}
+
+static bool isAddressInImage(const BYTE* base, DWORD imageSize, const void* addr, size_t len) {
+	const uintptr_t b = (uintptr_t)base;
+	const uintptr_t a = (uintptr_t)addr;
+	if (a < b || a + len < a) return false;
+	return (a - b) + len <= (uintptr_t)imageSize;
+}
+
 static bool isSupportedTribesExe() {
 	static const BYTE expectedTerrain[12] = {
 		0x81, 0xec, 0x84, 0x00, 0x00, 0x00, 0x55, 0x8b, 0xe9, 0x8b, 0x85, 0xc0
 	};
 	static const BYTE expectedDepth[4] = { 0x8b, 0x44, 0x24, 0x04 };
-	if ((DWORD)GetModuleHandleA(NULL) != 0x400000) return false;
+	HMODULE exeMod = GetModuleHandleA(NULL);
+	if ((DWORD)(uintptr_t)exeMod != 0x400000u) return false;
+
+	// Validate PE image bounds and committed readability before inspecting fixed addresses (M02).
+	const BYTE* base = (const BYTE*)exeMod;
+	if (!isReadableMemoryRange(base, sizeof(IMAGE_DOS_HEADER))) return false;
+	const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x1000) return false;
+	if (!isReadableMemoryRange(base + dos->e_lfanew, sizeof(IMAGE_NT_HEADERS))) return false;
+	const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+	const DWORD imgSize = nt->OptionalHeader.SizeOfImage;
+
+	if (!isAddressInImage(base, imgSize, TERRAIN_RENDER_ORIG, sizeof(expectedTerrain))) return false;
+	if (!isAddressInImage(base, imgSize, SET_DEPTH_MODE, sizeof(expectedDepth))) return false;
+	if (!isAddressInImage(base, imgSize, ENDFRAME_SLOT, sizeof(void*))) return false;
+	if (!isAddressInImage(base, imgSize, TERRAIN_RENDER_SLOT, sizeof(void*))) return false;
+	if (!isReadableMemoryRange(TERRAIN_RENDER_ORIG, sizeof(expectedTerrain))) return false;
+	if (!isReadableMemoryRange(SET_DEPTH_MODE, sizeof(expectedDepth))) return false;
+	if (!isReadableMemoryRange(ENDFRAME_SLOT, sizeof(void*))) return false;
+	if (!isReadableMemoryRange(TERRAIN_RENDER_SLOT, sizeof(void*))) return false;
+
 	if (memcmp(TERRAIN_RENDER_ORIG, expectedTerrain, sizeof(expectedTerrain)) != 0) return false;
 	if (memcmp(SET_DEPTH_MODE, expectedDepth, sizeof(expectedDepth)) != 0) return false;
 	return true;
@@ -131,8 +187,24 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_CLAMP_TO_EDGE                    0x812F
 #define GL_ARRAY_BUFFER                     0x8892
 #define GL_ARRAY_BUFFER_BINDING             0x8894
+#define GL_PIXEL_PACK_BUFFER                0x88EB
+#define GL_PIXEL_UNPACK_BUFFER              0x88EC
+#define GL_PIXEL_PACK_BUFFER_BINDING        0x88ED
+#define GL_PIXEL_UNPACK_BUFFER_BINDING      0x88EF
 #define GL_STREAM_DRAW                      0x88E0
+#define GL_STREAM_READ                      0x88E1
+#define GL_READ_ONLY                        0x88B8
+#define GL_TEXTURE_BASE_LEVEL               0x813C
+#define GL_TEXTURE_MAX_LEVEL                0x813D
 #define GL_VERTEX_ARRAY_BINDING             0x85B5
+#define GL_SAMPLER_BINDING                  0x8919
+#define GL_BLEND_DST_RGB                    0x80C8
+#define GL_BLEND_SRC_RGB                    0x80C9
+#define GL_BLEND_DST_ALPHA                  0x80CA
+#define GL_BLEND_SRC_ALPHA                  0x80CB
+#define GL_FUNC_ADD                         0x8006
+#define GL_BLEND_EQUATION_RGB               0x8009
+#define GL_BLEND_EQUATION_ALPHA             0x883D
 #define GL_RG                               0x8227
 #define GL_RG8                              0x822B
 #define GL_TEXTURE_2D_ARRAY                 0x8C1A
@@ -145,6 +217,7 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_DRAW_FRAMEBUFFER_BINDING         0x8CA6
 #define GL_READ_FRAMEBUFFER_BINDING         0x8CAA
 #define GL_COLOR_ATTACHMENT0                0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE             0x8CD5
 #endif
 
 typedef char GLchar;
@@ -164,20 +237,27 @@ typedef void(APIENTRY* PFNGLGETPROGRAMIVPROC)(GLuint, GLenum, GLint*);
 typedef void(APIENTRY* PFNGLGETPROGRAMINFOLOGPROC)(GLuint, GLsizei, GLsizei*, GLchar*);
 typedef void(APIENTRY* PFNGLUSEPROGRAMPROC)(GLuint);
 typedef void(APIENTRY* PFNGLDELETEPROGRAMPROC)(GLuint);
+typedef GLboolean(APIENTRY* PFNGLISPROGRAMPROC)(GLuint);
 typedef GLint(APIENTRY* PFNGLGETUNIFORMLOCATIONPROC)(GLuint, const GLchar*);
 typedef void(APIENTRY* PFNGLUNIFORM1FPROC)(GLint, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM1IPROC)(GLint, GLint);
 typedef void(APIENTRY* PFNGLUNIFORM2FPROC)(GLint, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM3FPROC)(GLint, GLfloat, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLACTIVETEXTUREPROC)(GLenum);
+typedef void(APIENTRY* PFNGLBINDSAMPLERPROC)(GLuint, GLuint);
+typedef void(APIENTRY* PFNGLBLENDFUNCSEPARATEPROC)(GLenum, GLenum, GLenum, GLenum);
+typedef void(APIENTRY* PFNGLBLENDEQUATIONSEPARATEPROC)(GLenum, GLenum);
 typedef void(APIENTRY* PFNGLGENBUFFERSPROC)(GLsizei, GLuint*);
 typedef void(APIENTRY* PFNGLBINDBUFFERPROC)(GLenum, GLuint);
 typedef void(APIENTRY* PFNGLBUFFERDATAPROC)(GLenum, GLsizeiptr, const void*, GLenum);
 typedef void(APIENTRY* PFNGLBUFFERSUBDATAPROC)(GLenum, GLintptr, GLsizeiptr, const void*);
+typedef void*(APIENTRY* PFNGLMAPBUFFERPROC)(GLenum, GLenum);
+typedef GLboolean(APIENTRY* PFNGLUNMAPBUFFERPROC)(GLenum);
 typedef void(APIENTRY* PFNGLDELETEBUFFERSPROC)(GLsizei, const GLuint*);
 typedef void(APIENTRY* PFNGLGENVERTEXARRAYSPROC)(GLsizei, GLuint*);
 typedef void(APIENTRY* PFNGLBINDVERTEXARRAYPROC)(GLuint);
 typedef void(APIENTRY* PFNGLDELETEVERTEXARRAYSPROC)(GLsizei, const GLuint*);
+typedef GLboolean(APIENTRY* PFNGLISVERTEXARRAYPROC)(GLuint);
 typedef void(APIENTRY* PFNGLENABLEVERTEXATTRIBARRAYPROC)(GLuint);
 typedef void(APIENTRY* PFNGLVERTEXATTRIBPOINTERPROC)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
 typedef void(APIENTRY* PFNGLTEXIMAGE3DPROC)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
@@ -187,6 +267,7 @@ typedef void(APIENTRY* PFNGLGENFRAMEBUFFERSPROC)(GLsizei, GLuint*);
 typedef void(APIENTRY* PFNGLBINDFRAMEBUFFERPROC)(GLenum, GLuint);
 typedef void(APIENTRY* PFNGLDELETEFRAMEBUFFERSPROC)(GLsizei, const GLuint*);
 typedef void(APIENTRY* PFNGLFRAMEBUFFERTEXTURE2DPROC)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef GLenum(APIENTRY* PFNGLCHECKFRAMEBUFFERSTATUSPROC)(GLenum);
 typedef void(APIENTRY* PFNGLBLITFRAMEBUFFERPROC)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 
 struct GLFuncs {
@@ -203,20 +284,27 @@ struct GLFuncs {
 	PFNGLGETPROGRAMINFOLOGPROC glGetProgramInfoLog;
 	PFNGLUSEPROGRAMPROC glUseProgram;
 	PFNGLDELETEPROGRAMPROC glDeleteProgram;
+	PFNGLISPROGRAMPROC glIsProgram;
 	PFNGLGETUNIFORMLOCATIONPROC glGetUniformLocation;
 	PFNGLUNIFORM1FPROC glUniform1f;
 	PFNGLUNIFORM1IPROC glUniform1i;
 	PFNGLUNIFORM2FPROC glUniform2f;
 	PFNGLUNIFORM3FPROC glUniform3f;
 	PFNGLACTIVETEXTUREPROC glActiveTexture;
+	PFNGLBINDSAMPLERPROC glBindSampler;
+	PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate;
+	PFNGLBLENDEQUATIONSEPARATEPROC glBlendEquationSeparate;
 	PFNGLGENBUFFERSPROC glGenBuffers;
 	PFNGLBINDBUFFERPROC glBindBuffer;
 	PFNGLBUFFERDATAPROC glBufferData;
 	PFNGLBUFFERSUBDATAPROC glBufferSubData;
+	PFNGLMAPBUFFERPROC glMapBuffer;
+	PFNGLUNMAPBUFFERPROC glUnmapBuffer;
 	PFNGLDELETEBUFFERSPROC glDeleteBuffers;
 	PFNGLGENVERTEXARRAYSPROC glGenVertexArrays;
 	PFNGLBINDVERTEXARRAYPROC glBindVertexArray;
 	PFNGLDELETEVERTEXARRAYSPROC glDeleteVertexArrays;
+	PFNGLISVERTEXARRAYPROC glIsVertexArray;
 	PFNGLENABLEVERTEXATTRIBARRAYPROC glEnableVertexAttribArray;
 	PFNGLVERTEXATTRIBPOINTERPROC glVertexAttribPointer;
 	PFNGLTEXIMAGE3DPROC glTexImage3D;
@@ -226,9 +314,14 @@ struct GLFuncs {
 	PFNGLBINDFRAMEBUFFERPROC glBindFramebuffer;
 	PFNGLDELETEFRAMEBUFFERSPROC glDeleteFramebuffers;
 	PFNGLFRAMEBUFFERTEXTURE2DPROC glFramebufferTexture2D;
+	PFNGLCHECKFRAMEBUFFERSTATUSPROC glCheckFramebufferStatus;
 	PFNGLBLITFRAMEBUFFERPROC glBlitFramebuffer;
 	float maxAniso;
 	bool hasFboBlit;
+	bool hasPbo;
+	bool hasSamplers;
+	bool hasSeparateBlend;
+	bool hasSeparateBlendEq;
 	bool ready;
 };
 
@@ -237,6 +330,19 @@ static GLFuncs glfn;
 static PROC validGLProc(PROC proc) {
 	const ULONG_PTR v = (ULONG_PTR)proc;
 	return (v <= 3 || v == (ULONG_PTR)-1) ? NULL : proc;
+}
+
+static bool hasGlExtension(const char* exts, const char* target) {
+	if (!exts || !target || !target[0]) return false;
+	const size_t tlen = strlen(target);
+	const char* p = exts;
+	while (*p) {
+		while (*p == ' ') ++p;
+		const char* start = p;
+		while (*p && *p != ' ') ++p;
+		if ((size_t)(p - start) == tlen && memcmp(start, target, tlen) == 0) return true;
+	}
+	return false;
 }
 
 static bool loadGLFuncs() {
@@ -255,20 +361,27 @@ static bool loadGLFuncs() {
 	LOAD_GL(glGetProgramInfoLog, PFNGLGETPROGRAMINFOLOGPROC);
 	LOAD_GL(glUseProgram, PFNGLUSEPROGRAMPROC);
 	LOAD_GL(glDeleteProgram, PFNGLDELETEPROGRAMPROC);
+	LOAD_GL(glIsProgram, PFNGLISPROGRAMPROC);
 	LOAD_GL(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC);
 	LOAD_GL(glUniform1f, PFNGLUNIFORM1FPROC);
 	LOAD_GL(glUniform1i, PFNGLUNIFORM1IPROC);
 	LOAD_GL(glUniform2f, PFNGLUNIFORM2FPROC);
 	LOAD_GL(glUniform3f, PFNGLUNIFORM3FPROC);
 	LOAD_GL(glActiveTexture, PFNGLACTIVETEXTUREPROC);
+	LOAD_GL(glBindSampler, PFNGLBINDSAMPLERPROC);
+	LOAD_GL(glBlendFuncSeparate, PFNGLBLENDFUNCSEPARATEPROC);
+	LOAD_GL(glBlendEquationSeparate, PFNGLBLENDEQUATIONSEPARATEPROC);
 	LOAD_GL(glGenBuffers, PFNGLGENBUFFERSPROC);
 	LOAD_GL(glBindBuffer, PFNGLBINDBUFFERPROC);
 	LOAD_GL(glBufferData, PFNGLBUFFERDATAPROC);
 	LOAD_GL(glBufferSubData, PFNGLBUFFERSUBDATAPROC);
+	LOAD_GL(glMapBuffer, PFNGLMAPBUFFERPROC);
+	LOAD_GL(glUnmapBuffer, PFNGLUNMAPBUFFERPROC);
 	LOAD_GL(glDeleteBuffers, PFNGLDELETEBUFFERSPROC);
 	LOAD_GL(glGenVertexArrays, PFNGLGENVERTEXARRAYSPROC);
 	LOAD_GL(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC);
 	LOAD_GL(glDeleteVertexArrays, PFNGLDELETEVERTEXARRAYSPROC);
+	LOAD_GL(glIsVertexArray, PFNGLISVERTEXARRAYPROC);
 	LOAD_GL(glEnableVertexAttribArray, PFNGLENABLEVERTEXATTRIBARRAYPROC);
 	LOAD_GL(glVertexAttribPointer, PFNGLVERTEXATTRIBPOINTERPROC);
 	LOAD_GL(glTexImage3D, PFNGLTEXIMAGE3DPROC);
@@ -278,19 +391,26 @@ static bool loadGLFuncs() {
 	LOAD_GL(glBindFramebuffer, PFNGLBINDFRAMEBUFFERPROC);
 	LOAD_GL(glDeleteFramebuffers, PFNGLDELETEFRAMEBUFFERSPROC);
 	LOAD_GL(glFramebufferTexture2D, PFNGLFRAMEBUFFERTEXTURE2DPROC);
+	LOAD_GL(glCheckFramebufferStatus, PFNGLCHECKFRAMEBUFFERSTATUSPROC);
 	LOAD_GL(glBlitFramebuffer, PFNGLBLITFRAMEBUFFERPROC);
 #undef LOAD_GL
 
 	glfn.maxAniso = 1.0f;
 	const char* exts = (const char*)glGetString(GL_EXTENSIONS);
-	if (exts && strstr(exts, "GL_EXT_texture_filter_anisotropic")) {
+	if (hasGlExtension(exts, "GL_EXT_texture_filter_anisotropic")) {
 		GLfloat ma = 1.0f;
 		glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &ma);
 		if (ma >= 1.0f && ma <= 64.0f) glfn.maxAniso = ma;
 	}
 
 	glfn.hasFboBlit = glfn.glGenFramebuffers && glfn.glBindFramebuffer &&
-		glfn.glDeleteFramebuffers && glfn.glFramebufferTexture2D && glfn.glBlitFramebuffer;
+		glfn.glDeleteFramebuffers && glfn.glFramebufferTexture2D &&
+		glfn.glCheckFramebufferStatus && glfn.glBlitFramebuffer;
+	glfn.hasPbo = glfn.glGenBuffers && glfn.glBindBuffer && glfn.glBufferData &&
+		glfn.glMapBuffer && glfn.glUnmapBuffer && glfn.glDeleteBuffers;
+	glfn.hasSamplers = glfn.glBindSampler != NULL;
+	glfn.hasSeparateBlend = glfn.glBlendFuncSeparate != NULL;
+	glfn.hasSeparateBlendEq = glfn.glBlendEquationSeparate != NULL;
 
 	glfn.ready = glfn.glCreateShader && glfn.glShaderSource && glfn.glCompileShader &&
 		glfn.glGetShaderiv && glfn.glGetShaderInfoLog && glfn.glDeleteShader &&
@@ -442,31 +562,234 @@ static void resizeRgbaBilinear(const uint8_t* src, int sw, int sh, uint8_t* dst,
 	}
 }
 
-// Decode a PNG/BMP file into top-down RGBA8 via Windows Imaging Component (zero external deps).
-static bool loadImageRgbaWic(const std::string& path, std::vector<uint8_t>& outRgba, int& outW, int& outH) {
-	outRgba.clear();
-	outW = outH = 0;
+// Exact sRGB <-> linear lookup tables for 100% energy-preserving CPU mipmap generation.
+// Eliminates the gamma-space mip darkening that creates a subtle ~10-15m bright ring around the player.
+struct SrgbLut {
+	float toLin[256];
+	uint8_t toSrgb[4097];
+	bool init;
+};
+static SrgbLut gSrgbLut = {};
+
+static void ensureSrgbLut() {
+	if (gSrgbLut.init) return;
+	for (int i = 0; i < 256; ++i) {
+		float s = (float)i / 255.0f;
+		gSrgbLut.toLin[i] = (s <= 0.04045f) ? (s / 12.92f) : powf((s + 0.055f) / 1.055f, 2.4f);
+	}
+	for (int i = 0; i <= 4096; ++i) {
+		float l = (float)i / 4096.0f;
+		float s = (l <= 0.0031308f) ? (l * 12.92f) : (1.055f * powf(l, 1.0f / 2.4f) - 0.055f);
+		int iv = (int)(s * 255.0f + 0.5f);
+		gSrgbLut.toSrgb[i] = (uint8_t)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+	}
+	gSrgbLut.init = true;
+}
+
+static int calcMipLevels(int res) {
+	int levels = 1;
+	while (res > 1) { res >>= 1; levels++; }
+	return levels;
+}
+
+// Build full mip chain (level 0..levels-1) for an RGBA8 sRGB square tile in linear light.
+static void buildLinearSrgbMipChain(const uint8_t* baseRgba, int res, std::vector<std::vector<uint8_t>>& outMips) {
+	ensureSrgbLut();
+	const int levels = calcMipLevels(res);
+	outMips.clear();
+	outMips.resize((size_t)levels);
+
+	// Level 0: verbatim sRGB RGBA8
+	outMips[0].assign(baseRgba, baseRgba + (size_t)res * (size_t)res * 4);
+
+	// Convert level 0 to linear float RGB for energy-preserving box downsampling
+	std::vector<float> curLin((size_t)res * (size_t)res * 3);
+	const size_t pxCount = (size_t)res * (size_t)res;
+	for (size_t p = 0; p < pxCount; ++p) {
+		curLin[p * 3 + 0] = gSrgbLut.toLin[baseRgba[p * 4 + 0]];
+		curLin[p * 3 + 1] = gSrgbLut.toLin[baseRgba[p * 4 + 1]];
+		curLin[p * 3 + 2] = gSrgbLut.toLin[baseRgba[p * 4 + 2]];
+	}
+
+	int curW = res;
+	std::vector<float> nextLin;
+	for (int lvl = 1; lvl < levels; ++lvl) {
+		const int nw = (curW > 1) ? (curW >> 1) : 1;
+		nextLin.resize((size_t)nw * (size_t)nw * 3);
+		outMips[(size_t)lvl].resize((size_t)nw * (size_t)nw * 4);
+		uint8_t* dst = outMips[(size_t)lvl].data();
+
+		for (int y = 0; y < nw; ++y) {
+			const int sy0 = (std::min)(y * 2, curW - 1);
+			const int sy1 = (std::min)(y * 2 + 1, curW - 1);
+			for (int x = 0; x < nw; ++x) {
+				const int sx0 = (std::min)(x * 2, curW - 1);
+				const int sx1 = (std::min)(x * 2 + 1, curW - 1);
+				const float* p00 = &curLin[((size_t)sy0 * (size_t)curW + (size_t)sx0) * 3];
+				const float* p10 = &curLin[((size_t)sy0 * (size_t)curW + (size_t)sx1) * 3];
+				const float* p01 = &curLin[((size_t)sy1 * (size_t)curW + (size_t)sx0) * 3];
+				const float* p11 = &curLin[((size_t)sy1 * (size_t)curW + (size_t)sx1) * 3];
+				const size_t di = (size_t)y * (size_t)nw + (size_t)x;
+				for (int c = 0; c < 3; ++c) {
+					float avg = 0.25f * (p00[c] + p10[c] + p01[c] + p11[c]);
+					nextLin[di * 3 + (size_t)c] = avg;
+					int li = (int)(avg * 4096.0f + 0.5f);
+					if (li < 0) li = 0; else if (li > 4096) li = 4096;
+					dst[di * 4 + (size_t)c] = gSrgbLut.toSrgb[li];
+				}
+				dst[di * 4 + 3] = 255;
+			}
+		}
+		curLin.swap(nextLin);
+		curW = nw;
+	}
+}
+
+// Persistent CPU image & mip-chain cache so Alt-Tab GL context recreations upload directly from RAM
+// with zero disk I/O, zero PNG decoding, and zero mipmap recomputation (~15ms instead of ~1.5s!).
+// Bounded to 256 MB with LRU eviction across map switches so 32-bit Tribes.exe never exhausts VA space.
+struct CachedImage {
+	uint64_t fileSize;
+	uint64_t mtime;
+	uint64_t lastEpoch;
+	size_t approxBytes;
+	int w;
+	int h;
+	std::vector<uint8_t> rgba;
+	int mipRes;
+	std::vector<std::vector<uint8_t>> mips;
+};
+static std::map<std::string, CachedImage> gImageCache;
+static size_t gImageCacheBytes = 0;
+static uint64_t gCacheEpoch = 1;
+static const size_t kMaxImageCacheBytes = 256u * 1024u * 1024u;
+
+static size_t calcCachedImageBytes(const CachedImage& img) {
+	size_t bytes = img.rgba.size();
+	for (size_t i = 0; i < img.mips.size(); ++i) bytes += img.mips[i].size();
+	return bytes;
+}
+
+static void clearImageCache() {
+	gImageCache.clear();
+	gImageCacheBytes = 0;
+}
+
+static void putCachedImage(const std::string& path, CachedImage&& img) {
+	img.lastEpoch = gCacheEpoch;
+	img.approxBytes = calcCachedImageBytes(img);
+	auto it = gImageCache.find(path);
+	if (it != gImageCache.end()) {
+		if (gImageCacheBytes >= it->second.approxBytes)
+			gImageCacheBytes -= it->second.approxBytes;
+		else
+			gImageCacheBytes = 0;
+		gImageCacheBytes += img.approxBytes;
+		it->second = std::move(img);
+	} else {
+		gImageCacheBytes += img.approxBytes;
+		gImageCache.emplace(path, std::move(img));
+	}
+}
+
+static void evictImageCacheIfNeeded() {
+	while (gImageCacheBytes > kMaxImageCacheBytes) {
+		auto oldest = gImageCache.end();
+		for (auto it = gImageCache.begin(); it != gImageCache.end(); ++it) {
+			// Never evict entries actively used by the current map epoch.
+			if (it->second.lastEpoch >= gCacheEpoch) continue;
+			if (oldest == gImageCache.end() || it->second.lastEpoch < oldest->second.lastEpoch) {
+				oldest = it;
+			}
+		}
+		if (oldest == gImageCache.end()) break;
+		if (gImageCacheBytes >= oldest->second.approxBytes)
+			gImageCacheBytes -= oldest->second.approxBytes;
+		else
+			gImageCacheBytes = 0;
+		gImageCache.erase(oldest);
+	}
+}
+
+struct WicSession {
+	bool coTried;
+	bool didInit;
+	bool coFailed;
+	IWICImagingFactory* factory;
+	WicSession() : coTried(false), didInit(false), coFailed(false), factory(NULL) {}
+	~WicSession() {
+		if (factory) factory->Release();
+		if (didInit) CoUninitialize();
+	}
+	bool ensure() {
+		if (factory) return true;
+		if (coFailed) return false;
+		if (!coTried) {
+			coTried = true;
+			HRESULT hrInit = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+			if (hrInit == S_OK || hrInit == S_FALSE) {
+				didInit = true;
+			} else if (hrInit != RPC_E_CHANGED_MODE) {
+				coFailed = true;
+				return false;
+			}
+		}
+		HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+			IID_PPV_ARGS(&factory));
+		if (FAILED(hr)) { factory = NULL; return false; }
+		return true;
+	}
+};
+
+static bool queryFileStamp(const std::string& path, uint64_t& outSize, uint64_t& outMtime) {
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+	if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+	outSize = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+	outMtime = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+	return true;
+}
+
+// Ultra-fast 24-byte PNG IHDR probe (no decoding) to learn square image resolution on main thread in ~5us.
+static bool probePngDimensions(const std::string& path, int& outW, int& outH) {
+	FILE* fp = NULL;
+	if (fopen_s(&fp, path.c_str(), "rb") != 0 || !fp) return false;
+	uint8_t hdr[24] = {};
+	size_t n = fread(hdr, 1, sizeof(hdr), fp);
+	fclose(fp);
+	if (n < 24) return false;
+	static const uint8_t kSig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+	if (memcmp(hdr, kSig, 8) != 0) return false;
+	if (hdr[12] != 'I' || hdr[13] != 'H' || hdr[14] != 'D' || hdr[15] != 'R') return false;
+	int w = ((int)hdr[16] << 24) | ((int)hdr[17] << 16) | ((int)hdr[18] << 8) | (int)hdr[19];
+	int h = ((int)hdr[20] << 24) | ((int)hdr[21] << 16) | ((int)hdr[22] << 8) | (int)hdr[23];
+	if (w < 4 || h < 4 || w > 2048 || h > 2048) return false;
+	outW = w;
+	outH = h;
+	return true;
+}
+
+// Decode a PNG/BMP file into a standalone CachedImage via a caller-owned WicSession (thread-safe).
+static bool decodeImageRgbaWic(WicSession& wic, const std::string& path, CachedImage& outImg) {
+	uint64_t fSize = 0, fMtime = 0;
+	if (!queryFileStamp(path, fSize, fMtime)) return false;
+	if (!wic.ensure()) return false;
 
 	int wlen = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, NULL, 0);
 	if (wlen <= 1) return false;
 	std::wstring wpath((size_t)wlen, L'\0');
 	MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, &wpath[0], wlen);
 
-	HRESULT hrInit = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-	bool didInit = (hrInit == S_OK || hrInit == S_FALSE);
-
-	IWICImagingFactory* factory = NULL;
 	IWICBitmapDecoder* decoder = NULL;
 	IWICBitmapFrameDecode* frame = NULL;
 	IWICFormatConverter* conv = NULL;
+	CachedImage img;
+	img.fileSize = fSize;
+	img.mtime = fMtime;
+	img.w = img.h = img.mipRes = 0;
 	bool ok = false;
 
-	HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
-		IID_PPV_ARGS(&factory));
-	if (SUCCEEDED(hr) && factory) {
-		hr = factory->CreateDecoderFromFilename(wpath.c_str(), NULL, GENERIC_READ,
-			WICDecodeMetadataCacheOnDemand, &decoder);
-	}
+	HRESULT hr = wic.factory->CreateDecoderFromFilename(wpath.c_str(), NULL, GENERIC_READ,
+		WICDecodeMetadataCacheOnDemand, &decoder);
 	if (SUCCEEDED(hr) && decoder) {
 		hr = decoder->GetFrame(0, &frame);
 	}
@@ -474,16 +797,16 @@ static bool loadImageRgbaWic(const std::string& path, std::vector<uint8_t>& outR
 		UINT w = 0, h = 0;
 		hr = frame->GetSize(&w, &h);
 		if (SUCCEEDED(hr) && w >= 4 && h >= 4 && w <= 2048 && h <= 2048) {
-			hr = factory->CreateFormatConverter(&conv);
+			hr = wic.factory->CreateFormatConverter(&conv);
 			if (SUCCEEDED(hr) && conv) {
 				hr = conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA,
 					WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
 				if (SUCCEEDED(hr)) {
-					outRgba.resize((size_t)w * (size_t)h * 4);
-					hr = conv->CopyPixels(NULL, w * 4, (UINT)outRgba.size(), outRgba.data());
+					img.rgba.resize((size_t)w * (size_t)h * 4);
+					hr = conv->CopyPixels(NULL, w * 4, (UINT)img.rgba.size(), img.rgba.data());
 					if (SUCCEEDED(hr)) {
-						outW = (int)w;
-						outH = (int)h;
+						img.w = (int)w;
+						img.h = (int)h;
 						ok = true;
 					}
 				}
@@ -494,9 +817,63 @@ static bool loadImageRgbaWic(const std::string& path, std::vector<uint8_t>& outR
 	if (conv) conv->Release();
 	if (frame) frame->Release();
 	if (decoder) decoder->Release();
-	if (factory) factory->Release();
-	if (didInit) CoUninitialize();
-	return ok;
+	if (!ok) return false;
+
+	outImg = std::move(img);
+	return true;
+}
+
+// Background decode + linear-mipmap worker job (zero render-thread stalls on map load!).
+struct AsyncDecodeJob {
+	struct Req {
+		std::string path;
+		bool needLinearMips;
+	};
+	int targetRes;
+	std::vector<Req> reqs;
+	std::vector<CachedImage> results;
+	std::vector<uint8_t> okFlags;
+	volatile LONG cancel;
+	volatile LONG done;
+	HANDLE thread;
+};
+
+static DWORD WINAPI asyncDecodeWorker(LPVOID param) {
+	AsyncDecodeJob* job = (AsyncDecodeJob*)param;
+	WicSession wic;
+	const int targetRes = job->targetRes;
+	std::vector<uint8_t> resizeBuf;
+	job->results.resize(job->reqs.size());
+	job->okFlags.assign(job->reqs.size(), 0);
+	for (size_t i = 0; i < job->reqs.size(); ++i) {
+		if (InterlockedCompareExchange(&job->cancel, 0, 0) != 0) break;
+		CachedImage img;
+		if (decodeImageRgbaWic(wic, job->reqs[i].path, img) && img.w == img.h) {
+			if (InterlockedCompareExchange(&job->cancel, 0, 0) != 0) break;
+			if (job->reqs[i].needLinearMips && targetRes >= 128) {
+				if (img.w == targetRes && img.h == targetRes) {
+					buildLinearSrgbMipChain(img.rgba.data(), targetRes, img.mips);
+				} else {
+					resizeBuf.resize((size_t)targetRes * (size_t)targetRes * 4);
+					resizeRgbaBilinear(img.rgba.data(), img.w, img.h, resizeBuf.data(), targetRes, targetRes);
+					buildLinearSrgbMipChain(resizeBuf.data(), targetRes, img.mips);
+				}
+				img.mipRes = targetRes;
+			}
+			job->results[i] = std::move(img);
+			job->okFlags[i] = 1;
+		}
+	}
+	InterlockedExchange(&job->done, 1);
+	return 0;
+}
+
+static bool isImageCachedAndFresh(const std::string& path, bool needMips, int targetRes) {
+	auto it = gImageCache.find(path);
+	if (it == gImageCache.end() || it->second.rgba.empty()) return false;
+	if (needMips && (it->second.mipRes != targetRes || it->second.mips.empty())) return false;
+	it->second.lastEpoch = gCacheEpoch;
+	return true;
 }
 
 static std::string getPluginSubdir(const char* sub) {
@@ -588,10 +965,9 @@ static bool extractLightmapRgb(const char* lmBmp, std::vector<uint8_t>& outRgb, 
 	return true;
 }
 
-static inline void pushVert(std::vector<DiagVert>& out, std::vector<uint16_t>* outIds,
+static inline void pushVertUnchecked(std::vector<DiagVert>& out, std::vector<uint16_t>* outIds,
 	const float* verts, const float* hazeVals,
-	uint16_t vIdx, int vertCount, float tier, float sqLevel) {
-	if ((int)vIdx >= vertCount) return;
+	uint16_t vIdx, float tier, float sqLevel) {
 	const float* p = verts + (size_t)vIdx * 4;
 	DiagVert dv;
 	dv.x = p[0];
@@ -606,6 +982,16 @@ static inline void pushVert(std::vector<DiagVert>& out, std::vector<uint16_t>* o
 	dv.occ = 1.0f;
 	out.push_back(dv);
 	if (outIds) outIds->push_back(vIdx);
+}
+
+// Atomic triangle push: guarantees out.size() % 3 == 0 so gl_VertexID % 3 & mesh alignment never skew.
+static inline void pushTri(std::vector<DiagVert>& out, std::vector<uint16_t>* outIds,
+	const float* verts, const float* hazeVals,
+	uint16_t i0, uint16_t i1, uint16_t i2, int vertCount, float tier, float sqLevel) {
+	if ((int)i0 >= vertCount || (int)i1 >= vertCount || (int)i2 >= vertCount) return;
+	pushVertUnchecked(out, outIds, verts, hazeVals, i0, tier, sqLevel);
+	pushVertUnchecked(out, outIds, verts, hazeVals, i1, tier, sqLevel);
+	pushVertUnchecked(out, outIds, verts, hazeVals, i2, tier, sqLevel);
 }
 
 // Exact match to Tribes 1.40 0x00576fd0 (emitLevel0Square).
@@ -626,12 +1012,8 @@ static void emitLevel0Square(const uint16_t* sq, const TerrainEdge* edges, int e
 		v[2] = v[3];
 		v[3] = tmp;
 	}
-	pushVert(out, outIds, verts, hazeVals, v[0], vertCount, tier, 0.0f);
-	pushVert(out, outIds, verts, hazeVals, v[1], vertCount, tier, 0.0f);
-	pushVert(out, outIds, verts, hazeVals, v[2], vertCount, tier, 0.0f);
-	pushVert(out, outIds, verts, hazeVals, v[0], vertCount, tier, 0.0f);
-	pushVert(out, outIds, verts, hazeVals, v[2], vertCount, tier, 0.0f);
-	pushVert(out, outIds, verts, hazeVals, v[3], vertCount, tier, 0.0f);
+	pushTri(out, outIds, verts, hazeVals, v[0], v[1], v[2], vertCount, tier, 0.0f);
+	pushTri(out, outIds, verts, hazeVals, v[0], v[2], v[3], vertCount, tier, 0.0f);
 }
 
 // Exact match to Tribes 1.40 0x00577f40 (emitSubdividedSquare -> triangle fan).
@@ -676,20 +1058,19 @@ static void emitSubdividedSquare(const uint16_t* sq, const TerrainEdge* edges, i
 
 	if (loopCount < 3) return;
 	for (int k = 1; k + 1 < loopCount; ++k) {
-		pushVert(out, outIds, verts, hazeVals, loopVerts[0], vertCount, tier, sqLevel);
-		pushVert(out, outIds, verts, hazeVals, loopVerts[k], vertCount, tier, sqLevel);
-		pushVert(out, outIds, verts, hazeVals, loopVerts[k + 1], vertCount, tier, sqLevel);
+		pushTri(out, outIds, verts, hazeVals, loopVerts[0], loopVerts[k], loopVerts[k + 1], vertCount, tier, sqLevel);
 	}
 }
 
-// Compute smooth area-weighted classic heightfield vertex normals AND subtle macro
+// Compute smooth area-weighted classic heightfield vertex normals AND scale-invariant macro
 // terrain concavity/ridge occlusion directly from the exact emitted TerrainRenderState mesh.
 static void computeSmoothNormals(std::vector<DiagVert>& verts, const std::vector<uint16_t>& ids,
 	int vertCount, float squareSize, std::vector<float>& accum) {
 	if (verts.empty() || ids.size() != verts.size() || vertCount <= 0) return;
-	// Pack 6 floats per vertex: [nx, ny, nz, neighborZSum, neighborCount, selfZ]
-	accum.assign((size_t)vertCount * 6, 0.0f);
+	// Pack 5 floats per vertex: [nx, ny, nz, slopeConcavitySum, neighborCount]
+	accum.assign((size_t)vertCount * 5, 0.0f);
 
+	const float minLen = (std::max)(squareSize, 1.0f);
 	const size_t n = verts.size();
 	for (size_t i = 0; i + 2 < n; i += 3) {
 		const DiagVert& a = verts[i];
@@ -697,31 +1078,40 @@ static void computeSmoothNormals(std::vector<DiagVert>& verts, const std::vector
 		const DiagVert& c = verts[i + 2];
 		const float e1x = b.x - a.x, e1y = b.y - a.y, e1z = b.z - a.z;
 		const float e2x = c.x - a.x, e2y = c.y - a.y, e2z = c.z - a.z;
+		const float e3x = c.x - b.x, e3y = c.y - b.y, e3z = c.z - b.z;
 		float fnx = e1y * e2z - e1z * e2y;
 		float fny = e1z * e2x - e1x * e2z;
 		float fnz = e1x * e2y - e1y * e2x;
 		if (fnz < 0.0f) { fnx = -fnx; fny = -fny; fnz = -fnz; }
+
+		// Normalize vertical delta by horizontal edge length so concavity is identical across L0, Mid & Far LODs!
+		const float invAB = 1.0f / (std::max)(sqrtf(e1x * e1x + e1y * e1y), minLen);
+		const float invAC = 1.0f / (std::max)(sqrtf(e2x * e2x + e2y * e2y), minLen);
+		const float invBC = 1.0f / (std::max)(sqrtf(e3x * e3x + e3y * e3y), minLen);
+		const float sAB = e1z * invAB;
+		const float sAC = e2z * invAC;
+		const float sBC = e3z * invBC;
+
 		const uint16_t i0 = ids[i], i1 = ids[i + 1], i2 = ids[i + 2];
 		if ((int)i0 < vertCount) {
-			float* p = &accum[(size_t)i0 * 6];
+			float* p = &accum[(size_t)i0 * 5];
 			p[0] += fnx; p[1] += fny; p[2] += fnz;
-			p[3] += b.z + c.z; p[4] += 2.0f; p[5] = a.z;
+			p[3] += sAB + sAC; p[4] += 2.0f;
 		}
 		if ((int)i1 < vertCount) {
-			float* p = &accum[(size_t)i1 * 6];
+			float* p = &accum[(size_t)i1 * 5];
 			p[0] += fnx; p[1] += fny; p[2] += fnz;
-			p[3] += a.z + c.z; p[4] += 2.0f; p[5] = b.z;
+			p[3] += -sAB + sBC; p[4] += 2.0f;
 		}
 		if ((int)i2 < vertCount) {
-			float* p = &accum[(size_t)i2 * 6];
+			float* p = &accum[(size_t)i2 * 5];
 			p[0] += fnx; p[1] += fny; p[2] += fnz;
-			p[3] += a.z + b.z; p[4] += 2.0f; p[5] = c.z;
+			p[3] += -sAC - sBC; p[4] += 2.0f;
 		}
 	}
 
-	const float invSq = 1.0f / (std::max)(squareSize, 1.0f);
 	for (int v = 0; v < vertCount; ++v) {
-		float* p = &accum[(size_t)v * 6];
+		float* p = &accum[(size_t)v * 5];
 		const float len2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
 		if (len2 > 1e-10f) {
 			const float inv = 1.0f / sqrtf(len2);
@@ -729,12 +1119,11 @@ static void computeSmoothNormals(std::vector<DiagVert>& verts, const std::vector
 		} else {
 			p[0] = 0.0f; p[1] = 0.0f; p[2] = 1.0f;
 		}
-		// Concavity: positive in valley troughs (neighbors higher), negative on ridge crests
+		// Scale-invariant concavity: positive in valley troughs (neighbors higher), negative on ridge crests
 		float occ = 1.0f;
 		if (p[4] > 0.5f) {
-			const float avgZ = p[3] / p[4];
-			const float conc = (avgZ - p[5]) * invSq;
-			occ = 1.0f - conc * 0.42f;
+			const float conc = p[3] / p[4];
+			occ = 1.0f - conc * 0.45f;
 			if (occ < 0.78f) occ = 0.78f;
 			if (occ > 1.07f) occ = 1.07f;
 		}
@@ -744,7 +1133,7 @@ static void computeSmoothNormals(std::vector<DiagVert>& verts, const std::vector
 	for (size_t i = 0; i < n; ++i) {
 		const uint16_t id = ids[i];
 		if ((int)id < vertCount) {
-			const float* p = &accum[(size_t)id * 6];
+			const float* p = &accum[(size_t)id * 5];
 			verts[i].nx = p[0];
 			verts[i].ny = p[1];
 			verts[i].nz = p[2];
@@ -772,6 +1161,7 @@ static const char* TERRAIN_VERT_SRC =
 "out float vOcc;\n"
 "out vec3 vViewDirLocal;\n"
 "out float vViewDist;\n"
+"out vec3 vBary;\n"
 "void main() {\n"
 "    vLocalPos = aPos;\n"
 "    vHaze = aHaze;\n"
@@ -784,12 +1174,14 @@ static const char* TERRAIN_VERT_SRC =
 "    vec3 vView = -viewPos;\n"
 "    mat3 mv3 = mat3(gl_ModelViewMatrix);\n"
 "    vViewDirLocal = vec3(dot(mv3[0], vView), dot(mv3[1], vView), dot(mv3[2], vView));\n"
+"    int vid = gl_VertexID % 3;\n"
+"    vBary = (vid == 0) ? vec3(1.0, 0.0, 0.0) : ((vid == 1) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));\n"
 "    gl_Position = gl_ModelViewProjectionMatrix * vec4(aPos, 1.0);\n"
 "}\n";
 
 static const char* TERRAIN_FRAG_SRC =
 "#version 330 compatibility\n"
-"uniform sampler2D uMatMap;\n"          // unit 0: 256x256 RG8 (R=flags, G=matIdx)
+"uniform sampler2D uMatMap;\n"          // unit 0: 256x256 RGB8 (R=flags, G=matIdx, B=denseSlice)
 "uniform sampler2D uPhysLut;\n"         // unit 1: 256x1 RGBA8 (R=fType, G=elast/2, B=frict/2.5, A=tileClass)
 "uniform sampler2DArray uTileArray;\n"  // unit 2: NxNxC RGBA8 trilinear+aniso clamped albedo array
 "uniform sampler2D uLightMap;\n"        // unit 3: 256x256 RGB8 stock baked terrain lightmap (GL_REPEAT)
@@ -816,6 +1208,9 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform float uSkyBlend;\n"
 "uniform float uOcclusionStrength;\n"
 "uniform float uSkyAmbient;\n"
+"uniform float uFacetStrength;\n"
+"uniform float uEdgeStrength;\n"
+"uniform float uPolyGridStrength;\n"
 "in vec3 vLocalPos;\n"
 "in float vHaze;\n"
 "in float vTier;\n"
@@ -824,6 +1219,7 @@ static const char* TERRAIN_FRAG_SRC =
 "in float vOcc;\n"
 "in vec3 vViewDirLocal;\n"
 "in float vViewDist;\n"
+"in vec3 vBary;\n"
 "out vec4 fragColor;\n"
 "\n"
 "// Exact top-down GFXBitmap UV mapping verified against Tribes 1.40 0x00576a40 for all 8 orientations.\n"
@@ -898,6 +1294,7 @@ static const char* TERRAIN_FRAG_SRC =
 "    vec4 mm = texelFetch(uMatMap, cell, 0);\n"
 "    int flags = int(floor(mm.r * 255.0 + 0.5));\n"
 "    int matIdx = int(floor(mm.g * 255.0 + 0.5));\n"
+"    int denseSlice = int(floor(mm.b * 255.0 + 0.5));\n"
 "    int orient = flags & 7;\n"
 "\n"
 "    vec4 lut = texelFetch(uPhysLut, ivec2(matIdx, 0), 0);\n"
@@ -908,7 +1305,7 @@ static const char* TERRAIN_FRAG_SRC =
 "    // Mode 5: Remaster Pipeline (Step 2 Albedo + Step 3 World Detail + Step 4 Normals/Roughness/Lighting)\n"
 "    if (uMode == 5) {\n"
 "        if (uHasTileArray == 0 || uTileSliceCount <= 0) discard;\n"
-"        int slice = clamp(matIdx, 0, uTileSliceCount - 1);\n"
+"        int slice = clamp(denseSlice, 0, uTileSliceCount - 1);\n"
 "        vec2 uv = authoredTileUv(cellUv, orient);\n"
 "        vec2 duvX = authoredTileGrad(dGridX, orient);\n"
 "        vec2 duvY = authoredTileGrad(dGridY, orient);\n"
@@ -916,37 +1313,40 @@ static const char* TERRAIN_FRAG_SRC =
 "        // Exact Tribes 1.40 lightmap UV (0x005755b0: (grid + 0.5) / 256.0) + display-space base.\n"
 "        vec3 light = texture(uLightMap, (grid + 0.5) / 256.0).rgb;\n"
 "\n"
-"        // Step 3: Distance-faded continuous world-space micro-detail (breaks 8m tiling up close, zero shimmer far).\n"
+"        // Step 3: Linear-energy-neutral continuous world-space micro-detail (zero close-range brightness ring).\n"
 "        vec2 detNrmWorld = vec2(0.0);\n"
 "        float detRoughDelta = 0.0;\n"
-"        float detailFade = 1.0 - smoothstep(14.0, 62.0, vViewDist);\n"
+"        float detailFade = 1.0 - smoothstep(6.0, 55.0, vViewDist);\n"
 "        if (uHasDetailArray != 0 && uDetailStrength > 0.001 && detailFade > 0.005) {\n"
 "            vec4 dw = classifyDetailWeights(albedo, fType, tileClass);\n"
 "            // 2.22m world repeat (incommensurate with 8.0m tile grid) with smooth trilinear+aniso filtering.\n"
 "            vec2 detUv = vLocalPos.xy * 0.45;\n"
-"            vec4 dSample = vec4(0.5);\n"
 "            vec4 acc = vec4(0.0);\n"
 "            if (dw.x > 0.01) acc += dw.x * texture(uDetailArray, vec3(detUv, 0.0));\n"
 "            if (dw.y > 0.01) acc += dw.y * texture(uDetailArray, vec3(detUv, 1.0));\n"
 "            if (dw.z > 0.01) acc += dw.z * texture(uDetailArray, vec3(detUv, 2.0));\n"
 "            if (dw.w > 0.01) acc += dw.w * texture(uDetailArray, vec3(detUv, 3.0));\n"
-"            dSample = acc;\n"
 "            float detAmt = detailFade * uDetailStrength;\n"
-"            albedo *= clamp(1.0 + (dSample.r - 0.5) * 0.52 * detAmt, 0.72, 1.32);\n"
-"            detNrmWorld = (dSample.gb - 0.5) * 2.0 * detAmt;\n"
-"            detRoughDelta = (dSample.a - 0.5) * 0.14 * detAmt;\n"
+"            // Apply detail modulation in linear light so average emitted luminance is 100% invariant with distance!\n"
+"            vec3 albLin = pow(max(albedo, vec3(1e-4)), vec3(2.2));\n"
+"            albLin *= clamp(1.0 + (acc.r - 0.5) * 0.40 * detAmt, 0.72, 1.28);\n"
+"            albedo = pow(max(albLin, vec3(1e-6)), vec3(1.0 / 2.2));\n"
+"            detNrmWorld = (acc.gb - 0.5) * 2.0 * detAmt;\n"
+"            detRoughDelta = (acc.a - 0.5) * 0.08 * detAmt;\n"
 "        }\n"
 "\n"
-"        // Step 4: Per-material normal map, roughness, micro-AO & restrained stock-anchored directional lighting.\n"
+"        // Step 4: Per-material normal map, roughness, micro-AO & exact zero-mean stock-anchored lighting.\n"
 "        vec3 col = albedo * light;\n"
 "        if (uNormalStrength > 0.001 || uLightingStrength > 0.001) {\n"
-"            vec3 Nmacro = normalize(vNormal + vec3(0.0, 0.0, 1e-5));\n"
-"            vec3 T = normalize(vec3(1.0, 0.0, 0.0) - Nmacro * Nmacro.x);\n"
+"            float nLen2 = dot(vNormal, vNormal);\n"
+"            vec3 Nmacro = (nLen2 > 1e-8) ? (vNormal * inversesqrt(nLen2)) : vec3(0.0, 0.0, 1.0);\n"
+"            vec3 tRaw = vec3(1.0, 0.0, 0.0) - Nmacro * Nmacro.x;\n"
+"            vec3 T = (dot(tRaw, tRaw) > 1e-6) ? normalize(tRaw) : vec3(0.0, 1.0, 0.0);\n"
 "            vec3 B = normalize(cross(Nmacro, T));\n"
 "\n"
 "            vec2 nWorldXY = vec2(0.0);\n"
-"            float rough = 0.85;\n"
-"            float microAO = 1.0;\n"
+"            float rough = 0.86;\n"
+"            float microAO = 0.94;\n"
 "            if (uHasNormalArray != 0) {\n"
 "                vec4 ns = textureGrad(uNormalArray, vec3(uv, float(slice)), duvX, duvY);\n"
 "                vec2 nTex = ns.rg * 2.0 - 1.0;\n"
@@ -960,40 +1360,92 @@ static const char* TERRAIN_FRAG_SRC =
 "\n"
 "            // Gently taper high-freq normal amplitude at extreme distance so hazy ridges stay silky smooth.\n"
 "            float nrmDistFade = mix(0.35, 1.0, 1.0 - smoothstep(45.0, 150.0, vViewDist));\n"
-"            vec2 nTotal = (nWorldXY + detNrmWorld * 0.55) * (0.85 * uNormalStrength * nrmDistFade);\n"
+"            vec2 nTotal = (nWorldXY + detNrmWorld * 0.20) * (0.85 * uNormalStrength * nrmDistFade);\n"
 "            vec3 N = normalize(Nmacro + T * nTotal.x + B * nTotal.y);\n"
 "\n"
-"            vec3 L = normalize(uSunDir);\n"
-"            vec3 V = normalize(vViewDirLocal + vec3(0.0, 0.0, 1e-5));\n"
-"            vec3 H = normalize(L + V);\n"
+"            float lLen2 = dot(uSunDir, uSunDir);\n"
+"            vec3 L = (lLen2 > 1e-8) ? (uSunDir * inversesqrt(lLen2)) : vec3(0.0, 0.0, 1.0);\n"
+"            float vLen2 = dot(vViewDirLocal, vViewDirLocal);\n"
+"            vec3 V = (vLen2 > 1e-8) ? (vViewDirLocal * inversesqrt(vLen2)) : vec3(0.0, 0.0, 1.0);\n"
+"            vec3 lv = L + V;\n"
+"            vec3 H = (dot(lv, lv) > 1e-6) ? normalize(lv) : Nmacro;\n"
 "\n"
 "            float lmLum = dot(light, vec3(0.299, 0.587, 0.114));\n"
 "            float sunVis = smoothstep(0.20, 0.65, lmLum);\n"
 "            float ndlMacro = max(dot(Nmacro, L), 0.0);\n"
-"            float ndlMicro = max(dot(N, L), 0.0);\n"
 "\n"
-"            // Zero-mean differential micro-relief: preserves exact macro slope brightness & apparent angle.\n"
-"            float bumpDiff = (ndlMicro - ndlMacro) * 1.15 * sunVis;\n"
-"            // Subtle micro-AO crevice depth (centered near 0.95 so average brightness stays locked).\n"
-"            float aoFactor = mix(1.0, clamp(microAO / 0.95, 0.72, 1.08), clamp(uLightingStrength, 0.0, 1.5) * 0.85);\n"
+"            // Strictly zero-mean tangent-plane micro-relief in linear light:\n"
+"            // preserves exact macro slope brightness & hue at ALL distances and preset strengths!\n"
+"            float microDot = (dot(T, L) * nTotal.x + dot(B, L) * nTotal.y) * inversesqrt(1.0 + 0.35 * dot(nTotal, nTotal));\n"
+"            float bumpLin = clamp(1.0 + microDot * 1.75 * sunVis, 0.45, 1.65);\n"
 "\n"
-"            // Restrained roughness-driven specular (matte grass, softly gleaming sand grains & packed dirt).\n"
-"            float gloss = 1.0 - rough;\n"
-"            float specPow = mix(6.0, 56.0, gloss * gloss);\n"
-"            float ndh = max(dot(N, H), 0.0);\n"
-"            float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);\n"
-"            float specTerm = pow(ndh, specPow) * (0.025 + 0.16 * gloss * gloss) * (0.40 + 0.60 * fresnel);\n"
-"            specTerm *= sunVis * smoothstep(0.0, 0.20, ndlMicro) * uLightingStrength;\n"
+"            // Subtle micro-AO crevice depth (centered at 0.94 so average brightness stays locked).\n"
+"            float aoFactor = mix(1.0, clamp(microAO / 0.94, 0.74, 1.08), clamp(uLightingStrength, 0.0, 1.5) * 0.80);\n"
 "\n"
-"            // Gentle warm-sun / cool-sky directional micro-contrast to lift 1998 flat look while respecting lightmap.\n"
-"            vec3 sunTint = vec3(1.05, 1.00, 0.91);\n"
-"            col = albedo * light * aoFactor * clamp(1.0 + bumpDiff, 0.55, 1.48) + sunTint * specTerm;\n"
+"            // Roughness-gated mineral specular: zero plastic glare/blueish cast on matte grass (rough >= 0.80);\n"
+"            // restrained warm sunlit glint only on smoother sand, compacted dirt & concrete.\n"
+"            float gloss = clamp(1.0 - rough, 0.0, 1.0);\n"
+"            float specMask = smoothstep(0.18, 0.52, gloss);\n"
+"            float specPow = mix(18.0, 64.0, gloss * gloss);\n"
+"            float ndh = clamp(dot(N, H), 0.0, 1.0);\n"
+"            float f1 = clamp(1.0 - clamp(dot(Nmacro, V), 0.0, 1.0), 0.0, 1.0);\n"
+"            float f2 = f1 * f1;\n"
+"            float fresnel = f2 * f2 * f1;\n"
+"            float specTerm = pow(max(ndh, 1e-6), specPow) * specMask * (0.095 * gloss * gloss) * (0.55 + 0.45 * fresnel);\n"
+"            specTerm *= sunVis * smoothstep(0.05, 0.25, ndlMacro) * uLightingStrength;\n"
+"\n"
+"            vec3 baseLin = pow(max(albedo * light * aoFactor, vec3(1e-6)), vec3(2.2));\n"
+"            vec3 litCol = pow(max(baseLin * bumpLin, vec3(1e-6)), vec3(1.0 / 2.2));\n"
+"            vec3 specTint = mix(vec3(1.04, 0.97, 0.84), albedo * 1.35 + vec3(0.15), 0.40);\n"
+"            col = litCol + specTint * specTerm;\n"
 "        }\n"
 "\n"
 "        // Step 5a: Subtle macro terrain concavity/ridge occlusion (deepens valleys, lifts crests cleanly).\n"
 "        if (uOcclusionStrength > 0.001) {\n"
 "            float macroOcc = mix(1.0, clamp(vOcc, 0.78, 1.07), clamp(uOcclusionStrength, 0.0, 2.0) * 0.85);\n"
 "            col *= macroOcc;\n"
+"        }\n"
+"\n"
+"        // Step 5a+: Optional competitive readability cues - flat polygon-face contrast,\n"
+"        // bold crisp 8m square grid borders (matching competitive grid packs while keeping full\n"
+"        // remastered terrain detail), and subtle inner triangle-fold diagonal creases.\n"
+"        if (uFacetStrength > 0.001) {\n"
+"            float nmLen2 = dot(vNormal, vNormal);\n"
+"            vec3 Nmac = (nmLen2 > 1e-8) ? (vNormal * inversesqrt(nmLen2)) : vec3(0.0, 0.0, 1.0);\n"
+"            vec3 fCross = cross(dFdx(vLocalPos), dFdy(vLocalPos));\n"
+"            float fcLen2 = dot(fCross, fCross);\n"
+"            vec3 Nface = (fcLen2 > 1e-12) ? (fCross * inversesqrt(fcLen2)) : Nmac;\n"
+"            if (Nface.z < 0.0) Nface = -Nface;\n"
+"            float lkLen2 = dot(uSunDir, uSunDir);\n"
+"            vec3 Lkey = (lkLen2 > 1e-8) ? (uSunDir * inversesqrt(lkLen2)) : vec3(0.0, 0.0, 1.0);\n"
+"            vec3 Lside = normalize(vec3(-Lkey.y, Lkey.x, 0.35));\n"
+"            float fDelta = (dot(Nface, Lkey) - dot(Nmac, Lkey)) * 1.35 + (dot(Nface, Lside) - dot(Nmac, Lside)) * 0.90;\n"
+"            float fSlope = (dot(Nface, Lkey) - 0.65) * 0.32 + (dot(Nface, Lside) - 0.32) * 0.18;\n"
+"            float fMul = clamp(1.0 + (fDelta + fSlope) * 0.72 * clamp(uFacetStrength, 0.0, 2.0), 0.62, 1.42);\n"
+"            col *= fMul;\n"
+"        }\n"
+"        if (uEdgeStrength > 0.001) {\n"
+"            vec3 bfw = max(fwidth(vBary), vec3(1e-4));\n"
+"            vec3 ed = vBary / bfw;\n"
+"            float edgeLine = 1.0 - smoothstep(0.0, 1.35, min(ed.x, min(ed.y, ed.z)));\n"
+"            float maxFw = max(bfw.x, max(bfw.y, bfw.z));\n"
+"            float edgeFade = (1.0 - smoothstep(0.055, 0.20, maxFw)) * (1.0 - smoothstep(140.0, 260.0, vViewDist));\n"
+"            col = mix(col, vec3(0.02, 0.02, 0.025), edgeLine * edgeFade * clamp(uEdgeStrength * 0.36, 0.0, 0.85));\n"
+"        }\n"
+"        if (uPolyGridStrength > 0.001) {\n"
+"            // Analytic world-space pristine 8m square grid (exact box-filter coverage AA):\n"
+"            // Bold solid black border (~14cm) up close like competitive bordered tiles; naturally tapers\n"
+"            // into delicate proportional lines at mid-range without thickening into dark graph paper!\n"
+"            vec2 fwUV = max(fwidth(grid) * 2.0, vec2(1e-4));\n"
+"            float lineW = clamp(0.018 * uPolyGridStrength, 0.004, 0.055);\n"
+"            vec2 drawW = clamp(vec2(lineW), fwUV, vec2(0.5));\n"
+"            vec2 gridUV = abs(fract(grid + 0.5) * 2.0 - 1.0);\n"
+"            vec2 grid2 = vec2(1.0) - smoothstep(drawW - fwUV * 0.75, drawW + fwUV * 0.75, gridUV);\n"
+"            grid2 *= pow(clamp(vec2(lineW) / drawW, vec2(1e-5), vec2(1.0)), vec2(0.72));\n"
+"            grid2 = mix(grid2, vec2(0.0), smoothstep(vec2(0.16), vec2(0.48), fwUV));\n"
+"            float sqLine = max(grid2.x, grid2.y);\n"
+"            float gridOpacity = clamp(sqLine * 0.92, 0.0, 0.94);\n"
+"            col = mix(col, vec3(0.02, 0.02, 0.025), gridOpacity);\n"
 "        }\n"
 "\n"
 "        // Step 5b: Restrained sky-hemisphere ambient fill in shadows (strictly chroma-limited so\n"
@@ -1021,7 +1473,7 @@ static const char* TERRAIN_FRAG_SRC =
 "                skyTuned = max(skyTuned, vec3(0.16, 0.16, 0.21));\n"
 "                hazeCol = mix(uHazeColor, skyTuned, clamp(uSkyBlend, 0.0, 1.0));\n"
 "            }\n"
-"            float midAerial = smoothstep(55.0, 210.0, vViewDist) * 0.14 * clamp(uSkyBlend, 0.0, 1.0);\n"
+"            float midAerial = smoothstep(70.0, 240.0, vViewDist) * 0.12 * clamp(uSkyBlend, 0.0, 1.0) * (0.35 + 0.65 * clamp(uSkyAmbient, 0.0, 1.0));\n"
 "            col = mix(col, hazeCol, midAerial);\n"
 "            float vis = clamp(vHaze, 0.0, 1.0);\n"
 "            col = mix(hazeCol, col, vis);\n"
@@ -1058,7 +1510,9 @@ static const char* TERRAIN_FRAG_SRC =
 "\n"
 "    vec3 dpx = dFdx(vLocalPos);\n"
 "    vec3 dpy = dFdy(vLocalPos);\n"
-"    vec3 nrm = normalize(cross(dpx, dpy) + vec3(0.0, 0.0, 1e-6));\n"
+"    vec3 dCross = cross(dpx, dpy);\n"
+"    float dcLen2 = dot(dCross, dCross);\n"
+"    vec3 nrm = (dcLen2 > 1e-12) ? (dCross * inversesqrt(dcLen2)) : vec3(0.0, 0.0, 1.0);\n"
 "    if (nrm.z < 0.0) nrm = -nrm;\n"
 "    float sun = clamp(dot(nrm, normalize(vec3(0.50, 0.35, 0.79))), 0.0, 1.0);\n"
 "    float shade = mix(0.68, 1.12, sun);\n"
@@ -1090,24 +1544,45 @@ static bool gShowGrid = true;
 static bool gUseHaze = true;
 static float gAniso = 16.0f;
 static bool gAnisoDirty = false;
-static float gDetailStrength = 1.0f;
-static float gNormalStrength = 1.0f;
-static float gLightingStrength = 1.0f;
+static float gDetailStrength = 0.85f;
+static float gNormalStrength = 0.95f;
+static float gLightingStrength = 0.85f;
 static float gSunDir[3] = { -0.6124f, 0.3536f, 0.7071f }; // DangerousCrossing baked sun (az=60, inc=45)
-static float gSkyBlend = 0.78f;
-static float gOcclusionStrength = 1.0f;
-static float gSkyAmbient = 0.45f;
+static float gSkyBlend = 0.80f;
+static float gOcclusionStrength = 0.90f;
+static float gSkyAmbient = 0.38f;
+static float gFacetStrength = 0.0f;
+static float gEdgeStrength = 0.0f;
+static float gPolyGridStrength = 0.0f;
 static bool gWorldHazeSync = true;
 static float gSkyHorizAvg[3] = { 0.5f, 0.5f, 0.5f };
 static bool gHasSkyAvg = false;
 static unsigned int gSkyAvgFrame = 0;
+static GLuint gSkyPbo[2] = { 0, 0 };
+static bool gSkyPboPrimed[2] = { false, false };
+static int gSkyPboIdx = 0;
 static float gFrameStockHaze[3] = { 0.5f, 0.5f, 0.5f };
 static bool gHasFrameStockHaze = false;
+static float gMapStockHaze[3] = { 0.5f, 0.5f, 0.5f };
+static bool gHasMapStockHaze = false;
+static float gLastWrittenWorldHaze[3] = { -1.0f, -1.0f, -1.0f };
+static bool gHasLastWrittenWorldHaze = false;
 static bool gForceReupload = false;
 static bool gDumpRequested = false;
 
+// Reserved high GL texture IDs ('TT' = 0x5454) so we never collide with Tribes 1.40's
+// manual low texture IDs or MarmaladeSkies (0x4D53xxxx) across Alt-Tab context recreations.
+static const GLuint TEX_ID_MATMAP  = 0x54540001u;
+static const GLuint TEX_ID_PHYSLUT = 0x54540002u;
+static const GLuint TEX_ID_TILES   = 0x54540003u;
+static const GLuint TEX_ID_LIGHT   = 0x54540004u;
+static const GLuint TEX_ID_NORMALS = 0x54540005u;
+static const GLuint TEX_ID_DETAIL  = 0x54540006u;
+static const GLuint TEX_ID_SKY     = 0x54540007u;
+
 static HGLRC gLastContext = NULL;
 static bool gGlReady = false;
+static bool gGlFailed = false;
 static std::string gGlVersionStr;
 static std::string gGlRendererStr;
 
@@ -1139,6 +1614,9 @@ static GLint gLocViewportSize = -1;
 static GLint gLocSkyBlend = -1;
 static GLint gLocOcclusionStrength = -1;
 static GLint gLocSkyAmbient = -1;
+static GLint gLocFacetStrength = -1;
+static GLint gLocEdgeStrength = -1;
+static GLint gLocPolyGridStrength = -1;
 
 static GLuint gMatMapTex = 0;
 static GLuint gPhysLutTex = 0;
@@ -1165,6 +1643,31 @@ static const void* gLastBlock = NULL;
 static const uint8_t* gLastMatMap = NULL;
 static const void* gLastMatList = NULL;
 static uint32_t gLastMatMapHash = 0;
+
+// Zero-stall async decode + incremental GPU upload state (4 slices/frame -> < 2ms/frame!).
+enum StreamStage { StreamIdle = 0, StreamWaitAsync = 1, StreamUploading = 2 };
+struct StreamUploadState {
+	StreamStage stage;
+	int targetRes;
+	int mipLevels;
+	int denseCount;
+	int sliceCount;
+	int overrideLoaded;
+	int normalLoaded;
+	int nextSlice;
+	bool glAllocated;
+	double maxBatchMs;
+	std::vector<int> usedMats;
+	std::vector<std::string> tilePaths;
+	std::vector<std::string> nrmPaths;
+	std::vector<std::vector<uint8_t>> stockTiles;
+	std::vector<int> stockW;
+	std::vector<int> stockH;
+	std::vector<std::string> detPaths;
+};
+static StreamUploadState gStream = {};
+static AsyncDecodeJob* gAsyncJob = NULL;
+static bool gClearCacheWhenJobIdle = false;
 
 static std::vector<DiagVert> gVerts;
 static std::vector<uint16_t> gVertIds;
@@ -1238,6 +1741,40 @@ static GLuint buildProgram(const char* vsrc, const char* fsrc) {
 	return prog;
 }
 
+static void resetGLHandlesForNewContext() {
+	gTerrainProg = 0;
+	gVbo = 0;
+	gVao = 0;
+	gVboCapacityVerts = 0;
+	gMatMapTex = 0;
+	gPhysLutTex = 0;
+	gTileArrayTex = 0;
+	gLightMapTex = 0;
+	gNormalArrayTex = 0;
+	gDetailArrayTex = 0;
+	gSkyTex = 0;
+	gSkyFbo = 0;
+	gSkyPbo[0] = gSkyPbo[1] = 0;
+	gSkyPboPrimed[0] = gSkyPboPrimed[1] = false;
+	gSkyPboIdx = 0;
+	gHasSkyAvg = false;
+	gHasTileArray = false;
+	gHasNormalArray = false;
+	gHasDetailArray = false;
+	gHasSkyTex = false;
+	gTileArrayRes = 0;
+	gTileSliceCount = 0;
+	gOverrideCount = 0;
+	gNormalOverrideCount = 0;
+	gLastBlock = NULL;
+	gLastMatMap = NULL;
+	gLastMatList = NULL;
+	gStream.stage = StreamIdle;
+	gStream.glAllocated = false;
+	gGlReady = false;
+	gGlFailed = false;
+}
+
 #ifdef TANGERINE_TEST
 static void releaseGLResources() {
 	if (gGlReady) {
@@ -1252,66 +1789,89 @@ static void releaseGLResources() {
 		if (gDetailArrayTex) glDeleteTextures(1, &gDetailArrayTex);
 		if (gSkyTex) glDeleteTextures(1, &gSkyTex);
 		if (gSkyFbo && glfn.hasFboBlit) glfn.glDeleteFramebuffers(1, &gSkyFbo);
+		if (glfn.hasPbo && (gSkyPbo[0] || gSkyPbo[1])) glfn.glDeleteBuffers(2, gSkyPbo);
 	}
-	gTerrainProg = 0;
-	gVbo = 0;
-	gVao = 0;
-	gVboCapacityVerts = 0;
-	gMatMapTex = 0;
-	gPhysLutTex = 0;
-	gTileArrayTex = 0;
-	gLightMapTex = 0;
-	gNormalArrayTex = 0;
-	gDetailArrayTex = 0;
-	gSkyTex = 0;
-	gSkyFbo = 0;
-	gHasTileArray = false;
-	gHasNormalArray = false;
-	gHasDetailArray = false;
-	gHasSkyTex = false;
-	gTileArrayRes = 0;
-	gTileSliceCount = 0;
-	gOverrideCount = 0;
-	gNormalOverrideCount = 0;
-	gLastBlock = NULL;
-	gLastMatMap = NULL;
-	gLastMatList = NULL;
-	gGlReady = false;
+	resetGLHandlesForNewContext();
+	gLastContext = NULL;
 }
 #endif
+
+// Self-contained RAII GL state guard for texture & mipmap uploads (prevents unpack/PBO/binding leaks, M08).
+struct ScopedGlUploadState {
+	GLint prevActive;
+	GLint prevTex0, prevTex1, prevTex2Arr, prevTex3, prevTex4Arr, prevTex5Arr;
+	GLint prevUnpackAlign, prevUnpackRowLen, prevUnpackSkipPix, prevUnpackSkipRows;
+	GLint prevUnpackBuf;
+	bool savedUnpackBuf;
+
+	ScopedGlUploadState()
+		: prevActive(GL_TEXTURE0), prevTex0(0), prevTex1(0), prevTex2Arr(0),
+		  prevTex3(0), prevTex4Arr(0), prevTex5Arr(0),
+		  prevUnpackAlign(4), prevUnpackRowLen(0), prevUnpackSkipPix(0), prevUnpackSkipRows(0),
+		  prevUnpackBuf(0), savedUnpackBuf(false) {
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+		glfn.glActiveTexture(GL_TEXTURE0); glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+		glfn.glActiveTexture(GL_TEXTURE1); glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
+		glfn.glActiveTexture(GL_TEXTURE2); glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTex2Arr);
+		glfn.glActiveTexture(GL_TEXTURE3); glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex3);
+		glfn.glActiveTexture(GL_TEXTURE4); glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTex4Arr);
+		glfn.glActiveTexture(GL_TEXTURE5); glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTex5Arr);
+		glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
+		glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevUnpackRowLen);
+		glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevUnpackSkipPix);
+		glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevUnpackSkipRows);
+		if (glfn.hasPbo) {
+			glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuf);
+			if (prevUnpackBuf != 0) glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+			savedUnpackBuf = true;
+		}
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+	}
+
+	~ScopedGlUploadState() {
+		if (savedUnpackBuf && prevUnpackBuf != 0) {
+			glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prevUnpackBuf);
+		}
+		glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, prevUnpackRowLen);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevUnpackSkipPix);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, prevUnpackSkipRows);
+		glfn.glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)prevTex5Arr);
+		glfn.glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)prevTex4Arr);
+		glfn.glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex3);
+		glfn.glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)prevTex2Arr);
+		glfn.glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex1);
+		glfn.glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex0);
+		glfn.glActiveTexture((GLenum)prevActive);
+	}
+};
 
 static bool ensureGLReady() {
 	HGLRC cur = wglGetCurrentContext();
 	if (!cur) return false;
-	if (cur != gLastContext) {
-		gTerrainProg = 0;
-		gVbo = 0;
-		gVao = 0;
-		gVboCapacityVerts = 0;
-		gMatMapTex = 0;
-		gPhysLutTex = 0;
-		gTileArrayTex = 0;
-		gLightMapTex = 0;
-		gNormalArrayTex = 0;
-		gDetailArrayTex = 0;
-		gSkyTex = 0;
-		gSkyFbo = 0;
-		gHasTileArray = false;
-		gHasNormalArray = false;
-		gHasDetailArray = false;
-		gHasSkyTex = false;
-		gTileArrayRes = 0;
-		gTileSliceCount = 0;
-		gOverrideCount = 0;
-		gNormalOverrideCount = 0;
-		gLastBlock = NULL;
-		gLastMatMap = NULL;
-		gLastMatList = NULL;
-		gGlReady = false;
+
+	// Detect both HGLRC changes AND reused HGLRC handles after Alt-Tab destruction (M10).
+	bool ctxRecreated = (cur != gLastContext);
+	if (!ctxRecreated && gGlReady) {
+		if ((glfn.glIsProgram && !glfn.glIsProgram(gTerrainProg)) ||
+			(glfn.glIsVertexArray && !glfn.glIsVertexArray(gVao))) {
+			ctxRecreated = true;
+		}
+	}
+	if (ctxRecreated) {
+		resetGLHandlesForNewContext();
 		gLastContext = cur;
 	}
+
 	if (gGlReady) return true;
+	// Never retry or flood console every frame on a context where GL 3.3 init failed (H05).
+	if (gGlFailed) return false;
+
 	if (!loadGLFuncs()) {
+		gGlFailed = true;
 		print("TangerineTrees: OpenGL 3.3 extensions unavailable.");
 		return false;
 	}
@@ -1322,7 +1882,10 @@ static bool ensureGLReady() {
 	gGlRendererStr = ren ? ren : "unknown";
 
 	gTerrainProg = buildProgram(TERRAIN_VERT_SRC, TERRAIN_FRAG_SRC);
-	if (!gTerrainProg) return false;
+	if (!gTerrainProg) {
+		gGlFailed = true;
+		return false;
+	}
 
 	gLocMatMap = glfn.glGetUniformLocation(gTerrainProg, "uMatMap");
 	gLocPhysLut = glfn.glGetUniformLocation(gTerrainProg, "uPhysLut");
@@ -1351,18 +1914,25 @@ static bool ensureGLReady() {
 	gLocSkyBlend = glfn.glGetUniformLocation(gTerrainProg, "uSkyBlend");
 	gLocOcclusionStrength = glfn.glGetUniformLocation(gTerrainProg, "uOcclusionStrength");
 	gLocSkyAmbient = glfn.glGetUniformLocation(gTerrainProg, "uSkyAmbient");
+	gLocFacetStrength = glfn.glGetUniformLocation(gTerrainProg, "uFacetStrength");
+	gLocEdgeStrength = glfn.glGetUniformLocation(gTerrainProg, "uEdgeStrength");
+	gLocPolyGridStrength = glfn.glGetUniformLocation(gTerrainProg, "uPolyGridStrength");
 
-	glGenTextures(1, &gMatMapTex);
-	glGenTextures(1, &gPhysLutTex);
-	glGenTextures(1, &gTileArrayTex);
-	glGenTextures(1, &gLightMapTex);
-	glGenTextures(1, &gNormalArrayTex);
-	glGenTextures(1, &gDetailArrayTex);
+	gMatMapTex = TEX_ID_MATMAP;
+	gPhysLutTex = TEX_ID_PHYSLUT;
+	gTileArrayTex = TEX_ID_TILES;
+	gLightMapTex = TEX_ID_LIGHT;
+	gNormalArrayTex = TEX_ID_NORMALS;
+	gDetailArrayTex = TEX_ID_DETAIL;
 	if (glfn.hasFboBlit) {
-		GLint prevActive = GL_TEXTURE0, prevTex6 = 0, prevDrawFbo = 0;
+		GLint prevActive = GL_TEXTURE0, prevTex6 = 0, prevDrawFbo = 0, prevUnpackBuf = 0;
 		glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
 		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
-		glGenTextures(1, &gSkyTex);
+		if (glfn.hasPbo) {
+			glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuf);
+			if (prevUnpackBuf != 0) glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		}
+		gSkyTex = TEX_ID_SKY;
 		glfn.glActiveTexture(GL_TEXTURE6);
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
 		glBindTexture(GL_TEXTURE_2D, gSkyTex);
@@ -1374,9 +1944,29 @@ static bool ensureGLReady() {
 		glfn.glGenFramebuffers(1, &gSkyFbo);
 		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gSkyFbo);
 		glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gSkyTex, 0);
+		GLenum fboStatus = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
 		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
 		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex6);
 		glfn.glActiveTexture((GLenum)prevActive);
+		if (glfn.hasPbo && prevUnpackBuf != 0) {
+			glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prevUnpackBuf);
+		}
+		if (fboStatus != GL_FRAMEBUFFER_COMPLETE) {
+			if (gSkyFbo) glfn.glDeleteFramebuffers(1, &gSkyFbo);
+			gSkyFbo = 0;
+			gSkyTex = 0;
+		} else if (glfn.hasPbo) {
+			GLint prevPackBuf = 0;
+			glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuf);
+			glfn.glGenBuffers(2, gSkyPbo);
+			for (int i = 0; i < 2; ++i) {
+				glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[i]);
+				glfn.glBufferData(GL_PIXEL_PACK_BUFFER, 4 * 2 * 4, NULL, GL_STREAM_READ);
+				gSkyPboPrimed[i] = false;
+			}
+			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
+			gSkyPboIdx = 0;
+		}
 	}
 
 	GLint prevVao = 0, prevBuf = 0;
@@ -1425,7 +2015,8 @@ static void captureSkySnapshot() {
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
 
 	if (prevScissor) glDisable(GL_SCISSOR_TEST);
-	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
+	// Read from the active draw framebuffer (where sky was just rendered), then restore both (M07).
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevDrawFbo);
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gSkyFbo);
 	glfn.glBlitFramebuffer(vp[0], vp[1], vp[0] + vp[2], vp[1] + vp[3],
 		0, 0, 64, 32, GL_COLOR_BUFFER_BIT, GL_LINEAR);
@@ -1436,9 +2027,9 @@ static void captureSkySnapshot() {
 	glBindTexture(GL_TEXTURE_2D, gSkyTex);
 	glfn.glGenerateMipmap(GL_TEXTURE_2D);
 
-	// Read back the tiny 4x2 mip (level 4 = 32 bytes) every 3rd frame (or first frame)
-	// to sync Tribes' global world fog color (buildings/bases/bridges) with the live sky!
-	if (gWorldHazeSync && (!gHasSkyAvg || (++gSkyAvgFrame % 3) == 0)) {
+	// Read back the tiny 4x2 mip (level 4 = 32 bytes) via double-buffered async PBO (zero GPU stall!)
+	// to sync Tribes' global world fog color (buildings/bases/bridges) with the live sky.
+	if (gWorldHazeSync && (!gHasSkyAvg || (++gSkyAvgFrame % 6) == 0)) {
 		GLint prevPackAlign = 4, prevPackRowLen = 0, prevPackSkipPix = 0, prevPackSkipRows = 0;
 		glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlign);
 		glGetIntegerv(GL_PACK_ROW_LENGTH, &prevPackRowLen);
@@ -1450,32 +2041,72 @@ static void captureSkySnapshot() {
 		glPixelStorei(GL_PACK_SKIP_ROWS, 0);
 
 		uint8_t mip4[4 * 2 * 4] = {};
-		glGetTexImage(GL_TEXTURE_2D, 4, GL_RGBA, GL_UNSIGNED_BYTE, mip4);
+		bool haveSample = false;
+
+		if (glfn.hasPbo && gSkyPbo[0] && gSkyPbo[1]) {
+			GLint prevPackBuf = 0;
+			glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuf);
+			if (!gHasSkyAvg) {
+				// First frame only: sync read so frame 1 immediately gets the right sky haze
+				glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+				glGetTexImage(GL_TEXTURE_2D, 4, GL_RGBA, GL_UNSIGNED_BYTE, mip4);
+				haveSample = true;
+			} else {
+				const int readIdx = gSkyPboIdx ^ 1;
+				if (gSkyPboPrimed[readIdx]) {
+					glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[readIdx]);
+					const void* mapped = glfn.glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+					if (mapped) {
+						memcpy(mip4, mapped, sizeof(mip4));
+						haveSample = true;
+						glfn.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+					}
+				}
+			}
+			// Queue async readback into current PBO (returns immediately, zero pipeline flush)
+			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[gSkyPboIdx]);
+			glGetTexImage(GL_TEXTURE_2D, 4, GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
+			gSkyPboPrimed[gSkyPboIdx] = true;
+			gSkyPboIdx ^= 1;
+			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
+		} else {
+			glGetTexImage(GL_TEXTURE_2D, 4, GL_RGBA, GL_UNSIGNED_BYTE, mip4);
+			haveSample = true;
+		}
 
 		glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlign);
 		glPixelStorei(GL_PACK_ROW_LENGTH, prevPackRowLen);
 		glPixelStorei(GL_PACK_SKIP_PIXELS, prevPackSkipPix);
 		glPixelStorei(GL_PACK_SKIP_ROWS, prevPackSkipRows);
 
-		// Average the upper sky band (row y=1 of the 4x2 mip: top 50% of viewport)
-		float r = 0.0f, g = 0.0f, b = 0.0f;
-		for (int x = 0; x < 4; ++x) {
-			const int idx = (1 * 4 + x) * 4;
-			r += mip4[idx + 0] * (1.0f / 255.0f);
-			g += mip4[idx + 1] * (1.0f / 255.0f);
-			b += mip4[idx + 2] * (1.0f / 255.0f);
-		}
-		r *= 0.25f; g *= 0.25f; b *= 0.25f;
+		if (haveSample) {
+			// Average the upper sky band (row y=1 of the 4x2 mip: top 50% of viewport)
+			float r = 0.0f, g = 0.0f, b = 0.0f;
+			for (int x = 0; x < 4; ++x) {
+				const int idx = (1 * 4 + x) * 4;
+				r += mip4[idx + 0] * (1.0f / 255.0f);
+				g += mip4[idx + 1] * (1.0f / 255.0f);
+				b += mip4[idx + 2] * (1.0f / 255.0f);
+			}
+			r *= 0.25f; g *= 0.25f; b *= 0.25f;
 
-		// Apply the exact same restrained atmospheric curve as the terrain fragment shader
-		const float hLum = 0.299f * r + 0.587f * g + 0.114f * b;
-		float sr = (std::max)(hLum + (r - hLum) * 0.65f, 0.16f);
-		float sg = (std::max)(hLum + (g - hLum) * 0.65f, 0.16f);
-		float sb = (std::max)(hLum + (b - hLum) * 0.65f, 0.21f);
-		gSkyHorizAvg[0] = sr;
-		gSkyHorizAvg[1] = sg;
-		gSkyHorizAvg[2] = sb;
-		gHasSkyAvg = true;
+			// Apply the exact same restrained atmospheric curve as the terrain fragment shader
+			const float hLum = 0.299f * r + 0.587f * g + 0.114f * b;
+			float sr = (std::max)(hLum + (r - hLum) * 0.65f, 0.16f);
+			float sg = (std::max)(hLum + (g - hLum) * 0.65f, 0.16f);
+			float sb = (std::max)(hLum + (b - hLum) * 0.65f, 0.21f);
+			if (!gHasSkyAvg) {
+				gSkyHorizAvg[0] = sr;
+				gSkyHorizAvg[1] = sg;
+				gSkyHorizAvg[2] = sb;
+				gHasSkyAvg = true;
+			} else {
+				const float smooth = 0.35f;
+				gSkyHorizAvg[0] += (sr - gSkyHorizAvg[0]) * smooth;
+				gSkyHorizAvg[1] += (sg - gSkyHorizAvg[1]) * smooth;
+				gSkyHorizAvg[2] += (sb - gSkyHorizAvg[2]) * smooth;
+			}
+		}
 	}
 
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex6);
@@ -1505,20 +2136,270 @@ static void applyAnisoToTileArray() {
 	gAnisoDirty = false;
 }
 
+static bool pollAsyncDecodeJob() {
+	if (!gAsyncJob) return true;
+	if (InterlockedCompareExchange(&gAsyncJob->done, 0, 0) == 0) return false;
+	const bool cancelled = (InterlockedCompareExchange(&gAsyncJob->cancel, 0, 0) != 0);
+	if (!cancelled) {
+		for (size_t i = 0; i < gAsyncJob->reqs.size(); ++i) {
+			if (gAsyncJob->okFlags[i]) {
+				putCachedImage(gAsyncJob->reqs[i].path, std::move(gAsyncJob->results[i]));
+			}
+		}
+		evictImageCacheIfNeeded();
+	}
+	if (gAsyncJob->thread) CloseHandle(gAsyncJob->thread);
+	delete gAsyncJob;
+	gAsyncJob = NULL;
+	if (gClearCacheWhenJobIdle) {
+		gClearCacheWhenJobIdle = false;
+		clearImageCache();
+		gForceReupload = true;
+	}
+	return true;
+}
+
+// Upload up to maxSlicesPerStep dense slices to GL (keeps per-frame upload < 2ms on Alt-Tab & first load!).
+// Caller must hold ScopedGlUploadState.
+static void stepIncrementalGpuUpload(int maxSlicesPerStep) {
+	if (gStream.stage != StreamUploading || gStream.denseCount <= 0) return;
+
+	LARGE_INTEGER tb0, tb1, tbFreq;
+	QueryPerformanceFrequency(&tbFreq);
+	QueryPerformanceCounter(&tb0);
+
+	const int targetRes = gStream.targetRes;
+	const int mipLevels = gStream.mipLevels;
+	const int denseCount = gStream.denseCount;
+
+	if (!gStream.glAllocated) {
+		// Reserve compact dense 2D array storage (albedo + normals) and upload tiny 4-slice detail array
+		glfn.glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, gTileArrayTex);
+		for (int lvl = 0; lvl < mipLevels; ++lvl) {
+			const int lw = (std::max)(1, targetRes >> lvl);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, lvl, GL_RGBA8, lw, lw, denseCount,
+				0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		}
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, mipLevels - 1);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+		if (gStream.normalLoaded > 0) {
+			glfn.glActiveTexture(GL_TEXTURE4);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, gNormalArrayTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, targetRes, targetRes, denseCount,
+				0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		}
+
+		// Unit 5: 4-slice world-space seamless micro-detail array
+		gHasDetailArray = false;
+		const CachedImage* detImgs[4] = {};
+		int detRes = 0, detFound = 0;
+		for (int s = 0; s < 4; ++s) {
+			if (!gStream.detPaths[(size_t)s].empty()) {
+				auto it = gImageCache.find(gStream.detPaths[(size_t)s]);
+				if (it != gImageCache.end() && it->second.w == it->second.h && it->second.w >= 64) {
+					detImgs[s] = &it->second;
+					if (it->second.w > detRes) detRes = it->second.w;
+					detFound++;
+				}
+			}
+		}
+		if (detFound > 0 && detRes >= 64 && detRes <= 1024) {
+			glfn.glActiveTexture(GL_TEXTURE5);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, gDetailArrayTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, detRes, detRes, 4,
+				0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			std::vector<uint8_t> detBuf((size_t)detRes * (size_t)detRes * 4);
+			std::vector<uint8_t> neutralDet((size_t)detRes * (size_t)detRes * 4, 128);
+			for (int s = 0; s < 4; ++s) {
+				const CachedImage* dimg = detImgs[s];
+				if (dimg && !dimg->rgba.empty()) {
+					if (dimg->w == detRes && dimg->h == detRes) {
+						glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, s, detRes, detRes, 1,
+							GL_RGBA, GL_UNSIGNED_BYTE, dimg->rgba.data());
+					} else {
+						resizeRgbaBilinear(dimg->rgba.data(), dimg->w, dimg->h, detBuf.data(), detRes, detRes);
+						glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, s, detRes, detRes, 1,
+							GL_RGBA, GL_UNSIGNED_BYTE, detBuf.data());
+					}
+				} else {
+					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, s, detRes, detRes, 1,
+						GL_RGBA, GL_UNSIGNED_BYTE, neutralDet.data());
+				}
+			}
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+			glfn.glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+			gHasDetailArray = true;
+		}
+		gStream.glAllocated = true;
+	}
+
+	const int endSlice = (std::min)(denseCount, gStream.nextSlice + maxSlicesPerStep);
+	std::vector<uint8_t> sliceBuf;
+	std::vector<uint8_t> neutralNrm;
+	std::vector<std::vector<uint8_t>> scratchMips;
+
+	glfn.glActiveTexture(GL_TEXTURE2);
+	glBindTexture(GL_TEXTURE_2D_ARRAY, gTileArrayTex);
+	for (int d = gStream.nextSlice; d < endSlice; ++d) {
+		const std::vector<std::vector<uint8_t>>* mipsToUpload = NULL;
+		const std::string& tpath = gStream.tilePaths[(size_t)d];
+		if (!tpath.empty()) {
+			auto it = gImageCache.find(tpath);
+			if (it != gImageCache.end() && it->second.mipRes == targetRes && (int)it->second.mips.size() == mipLevels) {
+				mipsToUpload = &it->second.mips;
+			}
+		}
+		if (!mipsToUpload) {
+			if (!gStream.stockTiles[(size_t)d].empty() && gStream.stockW[(size_t)d] > 0) {
+				if (gStream.stockW[(size_t)d] == targetRes && gStream.stockH[(size_t)d] == targetRes) {
+					buildLinearSrgbMipChain(gStream.stockTiles[(size_t)d].data(), targetRes, scratchMips);
+				} else {
+					sliceBuf.resize((size_t)targetRes * (size_t)targetRes * 4);
+					resizeRgbaBilinear(gStream.stockTiles[(size_t)d].data(), gStream.stockW[(size_t)d], gStream.stockH[(size_t)d],
+						sliceBuf.data(), targetRes, targetRes);
+					buildLinearSrgbMipChain(sliceBuf.data(), targetRes, scratchMips);
+				}
+			} else {
+				sliceBuf.assign((size_t)targetRes * (size_t)targetRes * 4, 128);
+				buildLinearSrgbMipChain(sliceBuf.data(), targetRes, scratchMips);
+			}
+			mipsToUpload = &scratchMips;
+		}
+		for (int lvl = 0; lvl < mipLevels; ++lvl) {
+			const int lw = (std::max)(1, targetRes >> lvl);
+			glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, lvl, 0, 0, d, lw, lw, 1,
+				GL_RGBA, GL_UNSIGNED_BYTE, (*mipsToUpload)[(size_t)lvl].data());
+		}
+	}
+
+	if (gStream.normalLoaded > 0) {
+		glfn.glActiveTexture(GL_TEXTURE4);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, gNormalArrayTex);
+		for (int d = gStream.nextSlice; d < endSlice; ++d) {
+			const std::string& npath = gStream.nrmPaths[(size_t)d];
+			const CachedImage* nimg = NULL;
+			if (!npath.empty()) {
+				auto it = gImageCache.find(npath);
+				if (it != gImageCache.end() && !it->second.rgba.empty() && it->second.w > 0) nimg = &it->second;
+			}
+			if (nimg) {
+				if (nimg->w == targetRes && nimg->h == targetRes) {
+					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, d, targetRes, targetRes, 1,
+						GL_RGBA, GL_UNSIGNED_BYTE, nimg->rgba.data());
+				} else {
+					sliceBuf.resize((size_t)targetRes * (size_t)targetRes * 4);
+					resizeRgbaBilinear(nimg->rgba.data(), nimg->w, nimg->h, sliceBuf.data(), targetRes, targetRes);
+					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, d, targetRes, targetRes, 1,
+						GL_RGBA, GL_UNSIGNED_BYTE, sliceBuf.data());
+				}
+			} else {
+				if (neutralNrm.empty()) {
+					neutralNrm.resize((size_t)targetRes * (size_t)targetRes * 4);
+					for (size_t p = 0; p < (size_t)targetRes * (size_t)targetRes; ++p) {
+						neutralNrm[p * 4 + 0] = 128;
+						neutralNrm[p * 4 + 1] = 128;
+						neutralNrm[p * 4 + 2] = 220;
+						neutralNrm[p * 4 + 3] = 240;
+					}
+				}
+				glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, d, targetRes, targetRes, 1,
+					GL_RGBA, GL_UNSIGNED_BYTE, neutralNrm.data());
+			}
+		}
+	}
+
+	gStream.nextSlice = endSlice;
+
+	QueryPerformanceCounter(&tb1);
+	double batchMs = (tbFreq.QuadPart > 0)
+		? ((double)(tb1.QuadPart - tb0.QuadPart) * 1000.0 / (double)tbFreq.QuadPart)
+		: 0.0;
+	if (batchMs > gStream.maxBatchMs) gStream.maxBatchMs = batchMs;
+
+	if (gStream.nextSlice >= denseCount) {
+		if (gStream.normalLoaded > 0) {
+			glfn.glActiveTexture(GL_TEXTURE4);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, gNormalArrayTex);
+			glfn.glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+			gHasNormalArray = true;
+		}
+		gHasTileArray = true;
+		gTileArrayRes = targetRes;
+		gTileSliceCount = denseCount;
+		gOverrideCount = gStream.overrideLoaded;
+		gNormalOverrideCount = gStream.normalLoaded;
+		gStream.stage = StreamIdle;
+		applyAnisoToTileArray();
+
+		char msg[160];
+		snprintf(msg, sizeof(msg), "ready %d/%d dense slices (%dx%d, %d ov, %d nrm) - peak batch %.1fms",
+			denseCount, gStream.sliceCount, targetRes, targetRes,
+			gStream.overrideLoaded, gStream.normalLoaded, gStream.maxBatchMs);
+		print("TangerineTrees: %s", msg);
+	}
+}
+
 static void syncMaterialTextures(const void* block, const uint8_t* matMap, const void* matList,
 	const std::string* overrideDirArg = NULL) {
-	if (!block || !matMap || !matList) return;
+	if (!block || !matMap || !matList || !gGlReady) return;
 	const uint32_t hash = quickHashMatMap(matMap, 256 * 256 * 2);
+
+	// Fast path: same map & block - advance any in-progress async decode or incremental GPU upload!
 	if (!gForceReupload && block == gLastBlock && matMap == gLastMatMap &&
 		matList == gLastMatList && hash == gLastMatMapHash) {
-		if (gAnisoDirty) applyAnisoToTileArray();
+		if (gStream.stage == StreamWaitAsync) {
+			if (!pollAsyncDecodeJob()) return;
+			if (gForceReupload) {
+				// Reload was requested while worker was running; fall through to restart cleanly
+			} else {
+				gStream.stage = StreamUploading;
+				gStream.nextSlice = 0;
+				gStream.glAllocated = false;
+			}
+		}
+		if (gStream.stage == StreamUploading) {
+			ScopedGlUploadState glGuard;
+#ifdef TANGERINE_TEST
+			stepIncrementalGpuUpload(256);
+#else
+			stepIncrementalGpuUpload(4);
+#endif
+			return;
+		}
+		if (gAnisoDirty) {
+			ScopedGlUploadState glGuard;
+			applyAnisoToTileArray();
+		}
 		return;
 	}
+
+	// If a prior background worker is still running for an obsolete map/reload, signal cancel and wait non-blockingly.
+	if (gAsyncJob) {
+		InterlockedExchange(&gAsyncJob->cancel, 1);
+		if (!pollAsyncDecodeJob()) return;
+	}
+
 	gForceReupload = false;
 	gLastBlock = block;
 	gLastMatMap = matMap;
 	gLastMatList = matList;
 	gLastMatMapHash = hash;
+	gCacheEpoch++;
+
+	ensureSrgbLut();
 
 	// Count squares per material index
 	uint32_t counts[256] = {};
@@ -1531,7 +2412,8 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 	const int baseIdx = *(const int*)((const char*)matList + 0x08);
 	const char* matArray = *(const char* const*)((const char*)matList + 0x20);
 	const int matCount = *(const int*)((const char*)matList + 0x28);
-	gMatListCount = matCount;
+	const bool validMatList = (matArray != NULL && baseIdx >= 0 && matCount > 0 && matCount <= 4096);
+	gMatListCount = validMatList ? matCount : 0;
 
 	// Scan optional override PNGs from plugins\TangerineTrees\textures\*.png
 	std::map<std::string, std::string> overridesByStem;
@@ -1542,13 +2424,31 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 	memset(lutRgba, 0, sizeof(lutRgba));
 	memset(gMatRecords, 0, sizeof(gMatRecords));
 
-	const int sliceCount = (matCount > 0) ? (std::min)(matCount, 256) : 0;
-	std::vector<std::vector<uint8_t>> rawTiles((size_t)sliceCount);
-	std::vector<int> rawW((size_t)sliceCount, 0);
-	std::vector<int> rawH((size_t)sliceCount, 0);
-	std::vector<std::vector<uint8_t>> rawNormals((size_t)sliceCount);
-	std::vector<int> rawNrmW((size_t)sliceCount, 0);
-	std::vector<int> rawNrmH((size_t)sliceCount, 0);
+	const int sliceCount = validMatList ? (std::min)(matCount, 256) : 0;
+	uint8_t sliceRemap[256] = {};
+	std::vector<int> usedMats;
+	usedMats.reserve(64);
+	for (int i = 0; i < sliceCount; ++i) {
+		if (counts[i] > 0) {
+			sliceRemap[i] = (uint8_t)usedMats.size();
+			usedMats.push_back(i);
+		}
+	}
+	const int denseCount = (int)usedMats.size();
+
+	// Prepare streaming metadata (< 0.5ms on main thread — ZERO PNG decoding here!)
+	gStream = StreamUploadState();
+	gStream.stage = StreamIdle;
+	gStream.sliceCount = sliceCount;
+	gStream.denseCount = denseCount;
+	gStream.usedMats = usedMats;
+	gStream.tilePaths.resize((size_t)denseCount);
+	gStream.nrmPaths.resize((size_t)denseCount);
+	gStream.stockTiles.resize((size_t)denseCount);
+	gStream.stockW.assign((size_t)denseCount, 0);
+	gStream.stockH.assign((size_t)denseCount, 0);
+	gStream.detPaths.resize(4);
+
 	int targetRes = 128;
 	int overrideLoaded = 0;
 	int normalLoaded = 0;
@@ -1592,40 +2492,48 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 				rec.friction = frict;
 			}
 
-			// Only decode & upload textures actually used by this map's terrain block (counts[i] > 0).
 			if (rec.squareCount > 0) {
-				// Try override PNG first, then fall back to live stock GFXBitmap
-				bool loaded = false;
+				const int d = (int)sliceRemap[i];
 				std::string stem = lowerStemOf(rec.mapFile);
 				auto it = overridesByStem.find(stem);
+				bool hasOv = false;
 				if (it != overridesByStem.end()) {
-					int ow = 0, oh = 0;
-					if (loadImageRgbaWic(it->second, rawTiles[(size_t)i], ow, oh) && ow == oh) {
-						rawW[(size_t)i] = ow;
-						rawH[(size_t)i] = oh;
+					int pw = 0, ph = 0;
+					auto cit = gImageCache.find(it->second);
+					if (cit != gImageCache.end() && cit->second.w == cit->second.h && cit->second.w >= 4) {
+						pw = cit->second.w; ph = cit->second.h;
+					} else {
+						probePngDimensions(it->second, pw, ph);
+					}
+					if (pw >= 4 && pw == ph) {
+						gStream.tilePaths[(size_t)d] = it->second;
 						rec.hasOverride = 1;
 						overrideLoaded++;
-						if (ow > targetRes) targetRes = ow;
-						loaded = true;
+						if (pw > targetRes) targetRes = pw;
+						hasOv = true;
 					}
 				}
-				if (!loaded) {
+				if (!hasOv) {
 					const char* resObj = *(const char* const*)(m + 0x00);
 					const char* gfxBmp = resObj ? *(const char* const*)(resObj + 0x14) : NULL;
 					int sw = 0, sh = 0;
-					if (extractGfxBitmapRgba(gfxBmp, rawTiles[(size_t)i], sw, sh)) {
-						rawW[(size_t)i] = sw;
-						rawH[(size_t)i] = sh;
+					if (extractGfxBitmapRgba(gfxBmp, gStream.stockTiles[(size_t)d], sw, sh)) {
+						gStream.stockW[(size_t)d] = sw;
+						gStream.stockH[(size_t)d] = sh;
 						if (sw > targetRes && sw <= 1024) targetRes = sw;
 					}
 				}
-				// Optional matched normal/roughness/AO map: <stem>_nrm.png
 				auto itNrm = overridesByStem.find(stem + "_nrm");
 				if (itNrm != overridesByStem.end()) {
 					int nw = 0, nh = 0;
-					if (loadImageRgbaWic(itNrm->second, rawNormals[(size_t)i], nw, nh) && nw == nh) {
-						rawNrmW[(size_t)i] = nw;
-						rawNrmH[(size_t)i] = nh;
+					auto cit = gImageCache.find(itNrm->second);
+					if (cit != gImageCache.end() && cit->second.w == cit->second.h && cit->second.w >= 4) {
+						nw = cit->second.w; nh = cit->second.h;
+					} else {
+						probePngDimensions(itNrm->second, nw, nh);
+					}
+					if (nw >= 4 && nw == nh) {
+						gStream.nrmPaths[(size_t)d] = itNrm->second;
 						normalLoaded++;
 					}
 				}
@@ -1642,22 +2550,41 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 
 	if (targetRes > 1024) targetRes = 1024;
 	if (targetRes < 128) targetRes = 128;
+	gStream.targetRes = targetRes;
+	gStream.mipLevels = calcMipLevels(targetRes);
+	gStream.overrideLoaded = overrideLoaded;
+	gStream.normalLoaded = normalLoaded;
 
-	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+	// Scan detail textures
+	{
+		static const char* kDetNames[4] = { "detail_grass", "detail_sand", "detail_path", "detail_concrete" };
+		std::map<std::string, std::string> detByStem;
+		scanOverrideTextures(getDetailTextureDir(), detByStem);
+		for (int s = 0; s < 4; ++s) {
+			auto it = detByStem.find(kDetNames[s]);
+			if (it != detByStem.end()) gStream.detPaths[(size_t)s] = it->second;
+		}
+	}
 
-	// Unit 0: 256x256 MaterialMap (RG8: R=flags, G=matIdx)
+	// Upload tiny map-level lookup textures immediately (< 0.5ms -> diagnostic Modes 1..4 work right away!)
+	ScopedGlUploadState glGuard;
+
+	std::vector<uint8_t> matMapRgb(256 * 256 * 3);
+	for (int i = 0; i < 256 * 256; ++i) {
+		const uint8_t flags = matMap[i * 2];
+		const uint8_t idx = matMap[i * 2 + 1];
+		matMapRgb[i * 3 + 0] = flags;
+		matMapRgb[i * 3 + 1] = idx;
+		matMapRgb[i * 3 + 2] = sliceRemap[idx];
+	}
 	glfn.glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, gMatMapTex);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, 256, 256, 0, GL_RG, GL_UNSIGNED_BYTE, matMap);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 256, 256, 0, GL_RGB, GL_UNSIGNED_BYTE, matMapRgb.data());
 
-	// Unit 1: 256x1 PhysicalMaterialLUT (RGBA8)
 	glfn.glActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, gPhysLutTex);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1666,48 +2593,6 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, lutRgba);
 
-	// Unit 2: GL_TEXTURE_2D_ARRAY of all terrain tiles (stock + remastered overrides)
-	gHasTileArray = false;
-	gTileArrayRes = 0;
-	gTileSliceCount = 0;
-	gOverrideCount = overrideLoaded;
-	if (sliceCount > 0) {
-		glfn.glActiveTexture(GL_TEXTURE2);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, gTileArrayTex);
-		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, targetRes, targetRes, sliceCount,
-			0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-
-		std::vector<uint8_t> sliceBuf((size_t)targetRes * (size_t)targetRes * 4);
-		std::vector<uint8_t> fallbackGray((size_t)targetRes * (size_t)targetRes * 4, 128);
-		for (int i = 0; i < sliceCount; ++i) {
-			if (counts[i] == 0) continue;
-			if (!rawTiles[(size_t)i].empty() && rawW[(size_t)i] > 0 && rawH[(size_t)i] > 0) {
-				if (rawW[(size_t)i] == targetRes && rawH[(size_t)i] == targetRes) {
-					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, targetRes, targetRes, 1,
-						GL_RGBA, GL_UNSIGNED_BYTE, rawTiles[(size_t)i].data());
-				} else {
-					resizeRgbaBilinear(rawTiles[(size_t)i].data(), rawW[(size_t)i], rawH[(size_t)i],
-						sliceBuf.data(), targetRes, targetRes);
-					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, targetRes, targetRes, 1,
-						GL_RGBA, GL_UNSIGNED_BYTE, sliceBuf.data());
-				}
-			} else {
-				glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, targetRes, targetRes, 1,
-					GL_RGBA, GL_UNSIGNED_BYTE, fallbackGray.data());
-			}
-		}
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		glfn.glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-		gHasTileArray = true;
-		gTileArrayRes = targetRes;
-		gTileSliceCount = sliceCount;
-		applyAnisoToTileArray();
-	}
-
-	// Unit 3: 256x256 stock terrain lightmap (TerrainBlock + 0x0c, decoded identically to 0x00426720)
 	const char* lmBmp = *(const char* const*)((const char*)block + 0x0c);
 	std::vector<uint8_t> lmRgb;
 	int lmW = 0, lmH = 0;
@@ -1724,99 +2609,70 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 1, 1, 0, GL_RGB, GL_UNSIGNED_BYTE, white);
 	}
 
-	// Unit 4: GL_TEXTURE_2D_ARRAY of matched Normal/Roughness/AO maps (<stem>_nrm.png)
+	gHasTileArray = false;
 	gHasNormalArray = false;
-	gNormalOverrideCount = normalLoaded;
-	if (sliceCount > 0 && normalLoaded > 0) {
-		glfn.glActiveTexture(GL_TEXTURE4);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, gNormalArrayTex);
-		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, targetRes, targetRes, sliceCount,
-			0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-
-		std::vector<uint8_t> sliceBuf((size_t)targetRes * (size_t)targetRes * 4);
-		std::vector<uint8_t> neutralNrm((size_t)targetRes * (size_t)targetRes * 4);
-		for (size_t p = 0; p < (size_t)targetRes * (size_t)targetRes; ++p) {
-			neutralNrm[p * 4 + 0] = 128; // nx = 0
-			neutralNrm[p * 4 + 1] = 128; // ny = 0
-			neutralNrm[p * 4 + 2] = 220; // rough = 0.86 (matte default)
-			neutralNrm[p * 4 + 3] = 255; // ao = 1.0
-		}
-		for (int i = 0; i < sliceCount; ++i) {
-			if (counts[i] == 0) continue;
-			if (!rawNormals[(size_t)i].empty() && rawNrmW[(size_t)i] > 0 && rawNrmH[(size_t)i] > 0) {
-				if (rawNrmW[(size_t)i] == targetRes && rawNrmH[(size_t)i] == targetRes) {
-					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, targetRes, targetRes, 1,
-						GL_RGBA, GL_UNSIGNED_BYTE, rawNormals[(size_t)i].data());
-				} else {
-					resizeRgbaBilinear(rawNormals[(size_t)i].data(), rawNrmW[(size_t)i], rawNrmH[(size_t)i],
-						sliceBuf.data(), targetRes, targetRes);
-					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, targetRes, targetRes, 1,
-						GL_RGBA, GL_UNSIGNED_BYTE, sliceBuf.data());
-				}
-			} else {
-				glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, targetRes, targetRes, 1,
-					GL_RGBA, GL_UNSIGNED_BYTE, neutralNrm.data());
-			}
-		}
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		glfn.glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-		gHasNormalArray = true;
-	}
-
-	// Unit 5: 4-slice world-space seamless micro-detail GL_TEXTURE_2D_ARRAY (grass, sand, path, concrete)
 	gHasDetailArray = false;
-	{
-		static const char* kDetNames[4] = { "detail_grass", "detail_sand", "detail_path", "detail_concrete" };
-		std::map<std::string, std::string> detByStem;
-		scanOverrideTextures(getDetailTextureDir(), detByStem);
-		std::vector<uint8_t> detRaw[4];
-		int detW[4] = {}, detH[4] = {};
-		int detRes = 0;
-		int detFound = 0;
-		for (int s = 0; s < 4; ++s) {
-			auto it = detByStem.find(kDetNames[s]);
-			if (it != detByStem.end()) {
-				if (loadImageRgbaWic(it->second, detRaw[s], detW[s], detH[s]) && detW[s] == detH[s]) {
-					if (detW[s] > detRes) detRes = detW[s];
-					detFound++;
-				}
-			}
+	gTileArrayRes = 0;
+	gTileSliceCount = 0;
+	gOverrideCount = overrideLoaded;
+	gNormalOverrideCount = normalLoaded;
+
+	if (denseCount <= 0) return;
+
+	// Build list of PNGs missing from RAM cache (to decode + linear-mipmap off-thread!)
+	std::vector<AsyncDecodeJob::Req> missing;
+	for (int d = 0; d < denseCount; ++d) {
+		if (!gStream.tilePaths[(size_t)d].empty() &&
+			!isImageCachedAndFresh(gStream.tilePaths[(size_t)d], true, targetRes)) {
+			missing.push_back({ gStream.tilePaths[(size_t)d], true });
 		}
-		if (detFound > 0 && detRes >= 64 && detRes <= 1024) {
-			glfn.glActiveTexture(GL_TEXTURE5);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, gDetailArrayTex);
-			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, detRes, detRes, 4,
-				0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-			std::vector<uint8_t> detBuf((size_t)detRes * (size_t)detRes * 4);
-			std::vector<uint8_t> neutralDet((size_t)detRes * (size_t)detRes * 4, 128);
-			for (int s = 0; s < 4; ++s) {
-				if (!detRaw[s].empty() && detW[s] > 0) {
-					if (detW[s] == detRes && detH[s] == detRes) {
-						glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, s, detRes, detRes, 1,
-							GL_RGBA, GL_UNSIGNED_BYTE, detRaw[s].data());
-					} else {
-						resizeRgbaBilinear(detRaw[s].data(), detW[s], detH[s], detBuf.data(), detRes, detRes);
-						glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, s, detRes, detRes, 1,
-							GL_RGBA, GL_UNSIGNED_BYTE, detBuf.data());
-					}
-				} else {
-					glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, s, detRes, detRes, 1,
-						GL_RGBA, GL_UNSIGNED_BYTE, neutralDet.data());
-				}
-			}
-			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-			glfn.glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-			gHasDetailArray = true;
+		if (!gStream.nrmPaths[(size_t)d].empty() &&
+			!isImageCachedAndFresh(gStream.nrmPaths[(size_t)d], false, targetRes)) {
+			missing.push_back({ gStream.nrmPaths[(size_t)d], false });
+		}
+	}
+	for (int s = 0; s < 4; ++s) {
+		if (!gStream.detPaths[(size_t)s].empty() &&
+			!isImageCachedAndFresh(gStream.detPaths[(size_t)s], false, 0)) {
+			missing.push_back({ gStream.detPaths[(size_t)s], false });
 		}
 	}
 
-	applyAnisoToTileArray();
+	if (!missing.empty()) {
+		AsyncDecodeJob* job = new AsyncDecodeJob();
+		job->targetRes = targetRes;
+		job->reqs = std::move(missing);
+		job->cancel = 0;
+		job->done = 0;
+		job->thread = NULL;
+#ifdef TANGERINE_TEST
+		asyncDecodeWorker(job);
+		gAsyncJob = job;
+		pollAsyncDecodeJob();
+		gStream.stage = StreamUploading;
+		stepIncrementalGpuUpload(256);
+#else
+		gAsyncJob = job;
+		job->thread = CreateThread(NULL, 0, asyncDecodeWorker, job, 0, NULL);
+		if (!job->thread) {
+			// Fallback if thread creation fails
+			asyncDecodeWorker(job);
+			pollAsyncDecodeJob();
+			gStream.stage = StreamUploading;
+			stepIncrementalGpuUpload(4);
+		} else {
+			gStream.stage = StreamWaitAsync;
+		}
+#endif
+	} else {
+		// 100% RAM cache hit (e.g., Alt-Tab context recreate!): stream incrementally at 4 slices/frame!
+		gStream.stage = StreamUploading;
+#ifdef TANGERINE_TEST
+		stepIncrementalGpuUpload(256);
+#else
+		stepIncrementalGpuUpload(4);
+#endif
+	}
 }
 
 static void writeMaterialsDump() {
@@ -1885,11 +2741,22 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	const int vertCount = *(const int*)(trs + 0x5940);
 	const int edgeCount = *(const int*)(trs + 0x5944);
 
-	if (!block || squareSize <= 0 || !edges || !verts || vertCount <= 0 || edgeCount <= 0) return;
+	if (!block || squareSize <= 0 || squareSize > 1024 || !edges || !verts ||
+		vertCount <= 0 || vertCount > 262144 || edgeCount <= 0 || edgeCount > 524288) return;
 
 	const uint8_t* matMap = *(const uint8_t* const*)((const char*)block + 0x00);
 	const void* matList = *(const void* const*)((const char*)block + 0x04);
 	if (!matMap || !matList) return;
+
+	// Sync map lookup & incrementally stream Mode 5 textures inside ScopedGlUploadState.
+	// While Mode 5 textures are decoding off-thread or streaming, return immediately before
+	// mesh extraction so stock terrain renders at full FPS with zero wasted work!
+	syncMaterialTextures(block, matMap, matList);
+	if (gDumpRequested) {
+		gDumpRequested = false;
+		writeMaterialsDump();
+	}
+	if (gMode == 5 && !gHasTileArray) return;
 
 	LARGE_INTEGER t0, t1, freq;
 	QueryPerformanceFrequency(&freq);
@@ -1910,7 +2777,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 			if (!bucket) continue;
 			const int sqN = *(const int*)(bucket + 0x04);
 			const uint16_t* const* sqList = *(const uint16_t* const* const*)(bucket + 0x14);
-			if (!sqList || sqN <= 0) continue;
+			if (!sqList || sqN <= 0 || sqN > 65536) continue;
 			for (int s = 0; s < sqN; ++s) {
 				emitLevel0Square(sqList[s], edges, edgeCount, verts, hazeVals, vertCount, 0.0f, gVerts, &gVertIds);
 				l0Count++;
@@ -1920,7 +2787,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 
 	const int l0DynCount = *(const int*)(trs + 0x5874);
 	const uint16_t* const* l0DynList = *(const uint16_t* const* const*)(trs + 0x5884);
-	if (l0DynList && l0DynCount > 0) {
+	if (l0DynList && l0DynCount > 0 && l0DynCount <= 65536) {
 		for (int s = 0; s < l0DynCount; ++s) {
 			emitLevel0Square(l0DynList[s], edges, edgeCount, verts, hazeVals, vertCount, 0.0f, gVerts, &gVertIds);
 		}
@@ -1928,7 +2795,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 
 	const int midCount = *(const int*)(trs + 0x589c);
 	const uint16_t* const* midList = *(const uint16_t* const* const*)(trs + 0x58ac);
-	if (midList && midCount > 0) {
+	if (midList && midCount > 0 && midCount <= 65536) {
 		for (int s = 0; s < midCount; ++s) {
 			emitSubdividedSquare(midList[s], edges, edgeCount, verts, hazeVals, vertCount, 1.0f, gVerts, &gVertIds);
 		}
@@ -1936,7 +2803,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 
 	const int farCount = *(const int*)(trs + 0x5888);
 	const uint16_t* const* farList = *(const uint16_t* const* const*)(trs + 0x5898);
-	if (farList && farCount > 0) {
+	if (farList && farCount > 0 && farCount <= 65536) {
 		for (int s = 0; s < farCount; ++s) {
 			emitSubdividedSquare(farList[s], edges, edgeCount, verts, hazeVals, vertCount, 2.0f, gVerts, &gVertIds);
 		}
@@ -1954,17 +2821,35 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 
 	if (gVerts.empty()) return;
 
-	// Save OpenGL state explicitly (same discipline as MarmaladeSkies).
+	// Save OpenGL state explicitly (hardened against M05/M06/M09/L04 state leaks).
 	GLboolean prevDepthTest = glIsEnabled(GL_DEPTH_TEST);
 	GLboolean prevDepthMask = GL_TRUE;
 	glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
 	GLint prevDepthFunc = GL_LESS;
 	glGetIntegerv(GL_DEPTH_FUNC, &prevDepthFunc);
 	GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+	GLboolean prevStencil = glIsEnabled(GL_STENCIL_TEST);
+	GLboolean prevColorMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+	glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+	GLboolean prevLogicOp = glIsEnabled(GL_COLOR_LOGIC_OP);
+	GLboolean prevPolyStipple = glIsEnabled(GL_POLYGON_STIPPLE);
 	GLboolean prevBlend = glIsEnabled(GL_BLEND);
-	GLint prevBlendSrc = GL_SRC_ALPHA, prevBlendDst = GL_ONE_MINUS_SRC_ALPHA;
-	glGetIntegerv(GL_BLEND_SRC, &prevBlendSrc);
-	glGetIntegerv(GL_BLEND_DST, &prevBlendDst);
+	GLint prevBlendSrcRgb = GL_SRC_ALPHA, prevBlendDstRgb = GL_ONE_MINUS_SRC_ALPHA;
+	GLint prevBlendSrcAlpha = GL_SRC_ALPHA, prevBlendDstAlpha = GL_ONE_MINUS_SRC_ALPHA;
+	if (glfn.hasSeparateBlend) {
+		glGetIntegerv(GL_BLEND_SRC_RGB, &prevBlendSrcRgb);
+		glGetIntegerv(GL_BLEND_DST_RGB, &prevBlendDstRgb);
+		glGetIntegerv(GL_BLEND_SRC_ALPHA, &prevBlendSrcAlpha);
+		glGetIntegerv(GL_BLEND_DST_ALPHA, &prevBlendDstAlpha);
+	} else {
+		glGetIntegerv(GL_BLEND_SRC, &prevBlendSrcRgb);
+		glGetIntegerv(GL_BLEND_DST, &prevBlendDstRgb);
+	}
+	GLint prevBlendEqRgb = GL_FUNC_ADD, prevBlendEqAlpha = GL_FUNC_ADD;
+	if (glfn.hasSeparateBlendEq) {
+		glGetIntegerv(GL_BLEND_EQUATION_RGB, &prevBlendEqRgb);
+		glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &prevBlendEqAlpha);
+	}
 	GLboolean prevAlphaTest = glIsEnabled(GL_ALPHA_TEST);
 	GLboolean prevFog = glIsEnabled(GL_FOG);
 	GLboolean prevLighting = glIsEnabled(GL_LIGHTING);
@@ -1981,34 +2866,31 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	GLint prevActiveTex = GL_TEXTURE0;
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
 	GLint prevTex0 = 0, prevTex1 = 0, prevTex2Arr = 0, prevTex3 = 0, prevTex4Arr = 0, prevTex5Arr = 0, prevTex6 = 0;
+	GLint prevSamplers[7] = { 0, 0, 0, 0, 0, 0, 0 };
 	glfn.glActiveTexture(GL_TEXTURE0);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+	if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSamplers[0]); if (prevSamplers[0]) glfn.glBindSampler(0, 0); }
 	glfn.glActiveTexture(GL_TEXTURE1);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
+	if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSamplers[1]); if (prevSamplers[1]) glfn.glBindSampler(1, 0); }
 	glfn.glActiveTexture(GL_TEXTURE2);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTex2Arr);
+	if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSamplers[2]); if (prevSamplers[2]) glfn.glBindSampler(2, 0); }
 	glfn.glActiveTexture(GL_TEXTURE3);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex3);
+	if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSamplers[3]); if (prevSamplers[3]) glfn.glBindSampler(3, 0); }
 	glfn.glActiveTexture(GL_TEXTURE4);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTex4Arr);
+	if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSamplers[4]); if (prevSamplers[4]) glfn.glBindSampler(4, 0); }
 	glfn.glActiveTexture(GL_TEXTURE5);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTex5Arr);
+	if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSamplers[5]); if (prevSamplers[5]) glfn.glBindSampler(5, 0); }
 	glfn.glActiveTexture(GL_TEXTURE6);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
+	if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSamplers[6]); if (prevSamplers[6]) glfn.glBindSampler(6, 0); }
 	GLint prevVao = 0, prevArrayBuf = 0;
 	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
 	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
-	GLint prevUnpackAlign = 4, prevUnpackRowLen = 0, prevUnpackSkipPix = 0, prevUnpackSkipRows = 0;
-	glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
-	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevUnpackRowLen);
-	glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevUnpackSkipPix);
-	glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevUnpackSkipRows);
-
-	syncMaterialTextures(block, matMap, matList);
-	if (gDumpRequested) {
-		gDumpRequested = false;
-		writeMaterialsDump();
-	}
 
 	const float* tm = (const float*)((const char*)renderImage + 0xc4 + 4);
 	const float glMat[16] = {
@@ -2035,6 +2917,10 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	glEnable(GL_POLYGON_OFFSET_FILL);
 	glPolygonOffset(-0.5f, -1.0f);
 	glDisable(GL_CULL_FACE);
+	glDisable(GL_STENCIL_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDisable(GL_COLOR_LOGIC_OP);
+	glDisable(GL_POLYGON_STIPPLE);
 	glDisable(GL_ALPHA_TEST);
 	glDisable(GL_FOG);
 	glDisable(GL_LIGHTING);
@@ -2042,7 +2928,11 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 
 	if (gMode != 5 && gAlpha < 0.999f) {
 		glEnable(GL_BLEND);
-		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		if (glfn.hasSeparateBlendEq) glfn.glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+		if (glfn.hasSeparateBlend)
+			glfn.glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+		else
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 	} else {
 		glDisable(GL_BLEND);
 	}
@@ -2093,6 +2983,9 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocSkyBlend >= 0) glfn.glUniform1f(gLocSkyBlend, gSkyBlend);
 	if (gLocOcclusionStrength >= 0) glfn.glUniform1f(gLocOcclusionStrength, gOcclusionStrength);
 	if (gLocSkyAmbient >= 0) glfn.glUniform1f(gLocSkyAmbient, gSkyAmbient);
+	if (gLocFacetStrength >= 0) glfn.glUniform1f(gLocFacetStrength, gFacetStrength);
+	if (gLocEdgeStrength >= 0) glfn.glUniform1f(gLocEdgeStrength, gEdgeStrength);
+	if (gLocPolyGridStrength >= 0) glfn.glUniform1f(gLocPolyGridStrength, gPolyGridStrength);
 
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
@@ -2124,11 +3017,12 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex1);
 	glfn.glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex0);
+	if (glfn.hasSamplers) {
+		for (int u = 0; u < 7; ++u) {
+			if (prevSamplers[u]) glfn.glBindSampler((GLuint)u, (GLuint)prevSamplers[u]);
+		}
+	}
 	glfn.glActiveTexture((GLenum)prevActiveTex);
-	glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, prevUnpackRowLen);
-	glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevUnpackSkipPix);
-	glPixelStorei(GL_UNPACK_SKIP_ROWS, prevUnpackSkipRows);
 	glMatrixMode((GLenum)prevMatrixMode);
 	glPolygonMode(GL_FRONT, (GLenum)prevPolyMode[0]);
 	glPolygonMode(GL_BACK, (GLenum)prevPolyMode[1]);
@@ -2138,14 +3032,26 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	glDepthFunc((GLenum)prevDepthFunc);
 	glDepthMask(prevDepthMask);
 	if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+	if (prevStencil) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+	glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+	if (prevLogicOp) glEnable(GL_COLOR_LOGIC_OP); else glDisable(GL_COLOR_LOGIC_OP);
+	if (prevPolyStipple) glEnable(GL_POLYGON_STIPPLE); else glDisable(GL_POLYGON_STIPPLE);
 	if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-	glBlendFunc((GLenum)prevBlendSrc, (GLenum)prevBlendDst);
+	if (glfn.hasSeparateBlend)
+		glfn.glBlendFuncSeparate((GLenum)prevBlendSrcRgb, (GLenum)prevBlendDstRgb,
+			(GLenum)prevBlendSrcAlpha, (GLenum)prevBlendDstAlpha);
+	else
+		glBlendFunc((GLenum)prevBlendSrcRgb, (GLenum)prevBlendDstRgb);
+	if (glfn.hasSeparateBlendEq)
+		glfn.glBlendEquationSeparate((GLenum)prevBlendEqRgb, (GLenum)prevBlendEqAlpha);
 	if (prevAlphaTest) glEnable(GL_ALPHA_TEST); else glDisable(GL_ALPHA_TEST);
 	if (prevFog) glEnable(GL_FOG); else glDisable(GL_FOG);
 	if (prevLighting) glEnable(GL_LIGHTING); else glDisable(GL_LIGHTING);
 
 	QueryPerformanceCounter(&t1);
-	gStats.lastRenderMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+	gStats.lastRenderMs = (freq.QuadPart > 0)
+		? ((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart)
+		: 0.0;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2153,29 +3059,57 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 
 static void* gOrigTerrainRender = NULL;
 
+static bool rgbMatchesApprox(const float a[3], const float b[3]) {
+	return fabsf(a[0] - b[0]) < 1e-4f && fabsf(a[1] - b[1]) < 1e-4f && fabsf(a[2] - b[2]) < 1e-4f;
+}
+
 static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	// Capture live rendered sky (stock or MarmaladeSkies) BEFORE stock terrain overdraws the viewport,
 	// and optionally sync Tribes' global world fog color (surface +0x30) so distant bases/buildings
 	// share the exact same atmospheric horizon haze as the terrain behind them!
 	gHasSkyTex = false;
 	gHasFrameStockHaze = false;
-	if (gMode == 5 && (gSkyBlend > 0.001f || gSkyAmbient > 0.001f) && rc && self) {
+	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
 		void* setterPre = surfPre ? (*(void***)surfPre)[0x144 / 4] : NULL;
-		if (camPre && *(int*)(camPre + 0x04) == 0 && setterPre == SET_DEPTH_MODE && ensureGLReady()) {
-			memcpy(gFrameStockHaze, surfPre + 0x30, sizeof(gFrameStockHaze));
-			gHasFrameStockHaze = true;
-			captureSkySnapshot();
+		const bool eligiblePre = (camPre && *(int*)(camPre + 0x04) == 0 && setterPre == SET_DEPTH_MODE);
+		if (eligiblePre) {
+			float curSurfHaze[3];
+			memcpy(curSurfHaze, surfPre + 0x30, sizeof(curSurfHaze));
+			// Distinguish an engine/Sky::render refresh from our own prior override (M03).
+			if (!gHasLastWrittenWorldHaze || !rgbMatchesApprox(curSurfHaze, gLastWrittenWorldHaze)) {
+				memcpy(gMapStockHaze, curSurfHaze, sizeof(gMapStockHaze));
+				gHasMapStockHaze = true;
+				gHasLastWrittenWorldHaze = false;
+			}
+			const bool wantSkySync = (gMode == 5 && gHasTileArray && (gSkyBlend > 0.001f || gSkyAmbient > 0.001f));
+			if (wantSkySync && ensureGLReady()) {
+				memcpy(gFrameStockHaze, gHasMapStockHaze ? gMapStockHaze : curSurfHaze, sizeof(gFrameStockHaze));
+				gHasFrameStockHaze = true;
+				captureSkySnapshot();
 #ifndef TANGERINE_TEST
-			if (gWorldHazeSync && gHasSkyAvg && gSkyBlend > 0.001f) {
-				const float b = (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
-				float synced[3] = {
-					gFrameStockHaze[0] * (1.0f - b) + gSkyHorizAvg[0] * b,
-					gFrameStockHaze[1] * (1.0f - b) + gSkyHorizAvg[1] * b,
-					gFrameStockHaze[2] * (1.0f - b) + gSkyHorizAvg[2] * b
-				};
-				setSurfaceHazeColor(surfPre, synced);
+				if (gWorldHazeSync && gHasSkyAvg && gSkyBlend > 0.001f) {
+					const float b = (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
+					float synced[3] = {
+						gFrameStockHaze[0] * (1.0f - b) + gSkyHorizAvg[0] * b,
+						gFrameStockHaze[1] * (1.0f - b) + gSkyHorizAvg[1] * b,
+						gFrameStockHaze[2] * (1.0f - b) + gSkyHorizAvg[2] * b
+					};
+					setSurfaceHazeColor(surfPre, synced);
+					memcpy(gLastWrittenWorldHaze, synced, sizeof(gLastWrittenWorldHaze));
+					gHasLastWrittenWorldHaze = true;
+				} else if (gHasLastWrittenWorldHaze && gHasMapStockHaze) {
+					setSurfaceHazeColor(surfPre, gMapStockHaze);
+					gHasLastWrittenWorldHaze = false;
+				}
+#endif
+			}
+#ifndef TANGERINE_TEST
+			else if (gHasLastWrittenWorldHaze && gHasMapStockHaze) {
+				// Restore original map haze cleanly on skyless maps when disabled or worldHaze=0 (M03/L01).
+				setSurfaceHazeColor(surfPre, gMapStockHaze);
+				gHasLastWrittenWorldHaze = false;
 			}
 #endif
 		}
@@ -2213,7 +3147,44 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Console commands.
+// Console commands (strict finite-number validation per M20; zero GL calls on console thread).
+
+static bool parseFiniteFloat(const char* text, float& out) {
+	if (!text) return false;
+	while (*text && isspace((unsigned char)*text)) ++text;
+	if (!*text) return false;
+	char* end = NULL;
+	double val = strtod(text, &end);
+	if (end == text) return false;
+	while (*end && isspace((unsigned char)*end)) ++end;
+	if (*end != '\0') return false;
+	if (!isfinite(val) || val > (double)FLT_MAX || val < -(double)FLT_MAX) return false;
+	out = (float)val;
+	return true;
+}
+
+static bool parseStrictInt(const char* text, int& out) {
+	if (!text) return false;
+	while (*text && isspace((unsigned char)*text)) ++text;
+	if (!*text) return false;
+	char* end = NULL;
+	long val = strtol(text, &end, 10);
+	if (end == text) return false;
+	while (*end && isspace((unsigned char)*end)) ++end;
+	if (*end != '\0') return false;
+	if (val < INT_MIN || val > INT_MAX) return false;
+	out = (int)val;
+	return true;
+}
+
+static void setConsoleVarSafe(const char* name, const char* value) {
+#ifndef TANGERINE_TEST
+	if (*CONSOLE) setVariable(name, value);
+#else
+	(void)name;
+	(void)value;
+#endif
+}
 
 static const char* modeName(int m) {
 	switch (m) {
@@ -2232,8 +3203,8 @@ static void setMode(int m) {
 	if (m > 5) m = 5;
 	gMode = m;
 	if (m > 0) gLastActiveMode = m;
-	setVariable("TangerineTrees::Mode", modeName(gMode));
-	setVariable("TangerineTrees::Enabled", gMode > 0 ? "True" : "False");
+	setConsoleVarSafe("TangerineTrees::Mode", modeName(gMode));
+	setConsoleVarSafe("TangerineTrees::Enabled", gMode > 0 ? "True" : "False");
 	print("TangerineTrees: mode = %s", modeName(gMode));
 }
 
@@ -2253,12 +3224,13 @@ static const char* __cdecl cmdToggle(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdMode(void*, int, int argc, const char** argv) {
-	if (argc < 2) {
+	int m = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], m)) {
 		print("Usage: TangerineTrees::Mode(0=Stock|1=PhysMat|2=Elasticity|3=LOD|4=Orient|5=Remaster); current=%s",
 			modeName(gMode));
 		return "False";
 	}
-	setMode(atoi(argv[1]));
+	setMode(m);
 	return "True";
 }
 
@@ -2268,8 +3240,8 @@ static const char* __cdecl cmdNextMode(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdSetAlpha(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float a = (float)atof(argv[1]);
+	float a = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], a)) return "False";
 	if (a < 0.0f) a = 0.0f;
 	if (a > 1.0f) a = 1.0f;
 	gAlpha = a;
@@ -2280,22 +3252,24 @@ static const char* __cdecl cmdSetAlpha(void*, int, int argc, const char** argv) 
 }
 
 static const char* __cdecl cmdSetGrid(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	gShowGrid = atoi(argv[1]) != 0;
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gShowGrid = v != 0;
 	print("TangerineTrees: 8m square grid = %s", gShowGrid ? "on" : "off");
 	return "True";
 }
 
 static const char* __cdecl cmdSetHaze(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	gUseHaze = atoi(argv[1]) != 0;
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gUseHaze = v != 0;
 	print("TangerineTrees: terrain haze = %s", gUseHaze ? "on" : "off");
 	return "True";
 }
 
 static const char* __cdecl cmdSetAniso(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float a = (float)atof(argv[1]);
+	float a = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], a)) return "False";
 	if (a < 1.0f) a = 1.0f;
 	if (a > 16.0f) a = 16.0f;
 	gAniso = a;
@@ -2307,8 +3281,8 @@ static const char* __cdecl cmdSetAniso(void*, int, int argc, const char** argv) 
 }
 
 static const char* __cdecl cmdSetDetail(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float v = (float)atof(argv[1]);
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
 	if (v > 2.0f) v = 2.0f;
 	gDetailStrength = v;
@@ -2319,8 +3293,8 @@ static const char* __cdecl cmdSetDetail(void*, int, int argc, const char** argv)
 }
 
 static const char* __cdecl cmdSetNormals(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float v = (float)atof(argv[1]);
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
 	if (v > 2.0f) v = 2.0f;
 	gNormalStrength = v;
@@ -2331,8 +3305,8 @@ static const char* __cdecl cmdSetNormals(void*, int, int argc, const char** argv
 }
 
 static const char* __cdecl cmdSetLighting(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float v = (float)atof(argv[1]);
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
 	if (v > 2.0f) v = 2.0f;
 	gLightingStrength = v;
@@ -2343,15 +3317,15 @@ static const char* __cdecl cmdSetLighting(void*, int, int argc, const char** arg
 }
 
 static const char* __cdecl cmdSetSunDir(void*, int, int argc, const char** argv) {
-	if (argc < 4) return "False";
-	float x = (float)atof(argv[1]);
-	float y = (float)atof(argv[2]);
-	float z = (float)atof(argv[3]);
-	float len = sqrtf(x * x + y * y + z * z);
-	if (len < 1e-4f) return "False";
-	gSunDir[0] = x / len;
-	gSunDir[1] = y / len;
-	gSunDir[2] = z / len;
+	float x = 0.0f, y = 0.0f, z = 0.0f;
+	if (argc < 4 || !parseFiniteFloat(argv[1], x) || !parseFiniteFloat(argv[2], y) || !parseFiniteFloat(argv[3], z))
+		return "False";
+	double lenSq = (double)x * (double)x + (double)y * (double)y + (double)z * (double)z;
+	if (!isfinite(lenSq) || lenSq < 1e-8) return "False";
+	double invLen = 1.0 / sqrt(lenSq);
+	gSunDir[0] = (float)((double)x * invLen);
+	gSunDir[1] = (float)((double)y * invLen);
+	gSunDir[2] = (float)((double)z * invLen);
 	char buf[64];
 	snprintf(buf, sizeof(buf), "(%.3f, %.3f, %.3f)", gSunDir[0], gSunDir[1], gSunDir[2]);
 	print("TangerineTrees: sun direction = %s", buf);
@@ -2359,8 +3333,8 @@ static const char* __cdecl cmdSetSunDir(void*, int, int argc, const char** argv)
 }
 
 static const char* __cdecl cmdSetSkyBlend(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float v = (float)atof(argv[1]);
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
 	if (v > 1.0f) v = 1.0f;
 	gSkyBlend = v;
@@ -2371,8 +3345,8 @@ static const char* __cdecl cmdSetSkyBlend(void*, int, int argc, const char** arg
 }
 
 static const char* __cdecl cmdSetOcclusion(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float v = (float)atof(argv[1]);
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
 	if (v > 2.0f) v = 2.0f;
 	gOcclusionStrength = v;
@@ -2383,8 +3357,8 @@ static const char* __cdecl cmdSetOcclusion(void*, int, int argc, const char** ar
 }
 
 static const char* __cdecl cmdSetSkyAmbient(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	float v = (float)atof(argv[1]);
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
 	if (v > 1.0f) v = 1.0f;
 	gSkyAmbient = v;
@@ -2395,10 +3369,47 @@ static const char* __cdecl cmdSetSkyAmbient(void*, int, int argc, const char** a
 }
 
 static const char* __cdecl cmdSetWorldHaze(void*, int, int argc, const char** argv) {
-	if (argc < 2) return "False";
-	gWorldHazeSync = atoi(argv[1]) != 0;
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gWorldHazeSync = v != 0;
 	gHasSkyAvg = false;
 	print("TangerineTrees: world/building haze sync = %s", gWorldHazeSync ? "on" : "off");
+	return "True";
+}
+
+static const char* __cdecl cmdSetFacets(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 2.0f) v = 2.0f;
+	gFacetStrength = v;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.2f", gFacetStrength);
+	print("TangerineTrees: polygon face facet contrast = %s", buf);
+	return "True";
+}
+
+static const char* __cdecl cmdSetEdges(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 2.0f) v = 2.0f;
+	gEdgeStrength = v;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.2f", gEdgeStrength);
+	print("TangerineTrees: polygon triangle edge lines = %s", buf);
+	return "True";
+}
+
+static const char* __cdecl cmdSetPolyGrid(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 2.0f) v = 2.0f;
+	gPolyGridStrength = v;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.2f", gPolyGridStrength);
+	print("TangerineTrees: competitive 8m square grid = %s", buf);
 	return "True";
 }
 
@@ -2423,7 +3434,7 @@ static double percentileOf(const std::vector<double>& sorted, double p) {
 }
 
 static void tickBench() {
-	if (!gBench.active) return;
+	if (!gBench.active || gBench.freq.QuadPart <= 0) return;
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	if (!gBench.hasPrev) {
@@ -2432,6 +3443,7 @@ static void tickBench() {
 		return;
 	}
 	double dtMs = (double)(now.QuadPart - gBench.prevTick.QuadPart) * 1000.0 / (double)gBench.freq.QuadPart;
+	if (dtMs < 0.0) dtMs = 0.0;
 	gBench.prevTick = now;
 	gBench.frameMs.push_back(dtMs);
 	gBench.passMs.push_back(gMode > 0 ? gStats.lastRenderMs : 0.0);
@@ -2467,8 +3479,8 @@ static void tickBench() {
 
 static const char* __cdecl cmdBench(void*, int, int argc, const char** argv) {
 	int frames = 240;
-	if (argc >= 2) {
-		frames = atoi(argv[1]);
+	if (argc >= 2 && argv[1] && argv[1][0]) {
+		if (!parseStrictInt(argv[1], frames)) return "False";
 		if (frames < 30) frames = 30;
 		if (frames > 2000) frames = 2000;
 	}
@@ -2497,15 +3509,19 @@ struct VisualPreset {
 	float occlusion;
 	float skyBlend;
 	float skyAmbient;
+	float facets;
+	float edges;
+	float polyGrid;
 	bool worldHaze;
 };
 
 static const VisualPreset kPresets[] = {
-	{ "balanced",    "Natural balanced remaster (default)",         16.0f, 1.00f, 1.00f, 1.00f, 1.00f, 0.78f, 0.45f, true  },
-	{ "punchy",      "Crisp detail, stronger relief & sand sheen",  16.0f, 1.35f, 1.45f, 1.35f, 1.25f, 0.82f, 0.50f, true  },
-	{ "competitive", "Clean high-contrast ski & material clarity",  16.0f, 0.85f, 1.10f, 0.90f, 0.85f, 0.50f, 0.25f, true  },
-	{ "subtle",      "Closest to stock lighting with crisp 512px",  16.0f, 0.60f, 0.65f, 0.60f, 0.55f, 0.35f, 0.15f, true  },
-	{ "albedo",      "Pure 512px albedo + stock lightmap & haze",   16.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, false },
+	{ "balanced",    "Natural balanced remaster (default)",               16.0f, 0.85f, 0.95f, 0.85f, 0.90f, 0.80f, 0.38f, 0.00f, 0.00f, 0.00f, true },
+	{ "punchy",      "Bold relief, deep valleys & warm mineral sheen",    16.0f, 1.25f, 1.50f, 1.40f, 1.55f, 0.85f, 0.45f, 0.00f, 0.00f, 0.00f, true },
+	{ "competitive", "Clean ski clarity, subtle slope facets, no noise",  16.0f, 0.00f, 0.45f, 0.00f, 0.35f, 0.65f, 0.10f, 0.30f, 0.00f, 0.00f, true },
+	{ "classic",     "Pure crisp 512px tiles + stock lightmap & sky fog", 16.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.78f, 0.00f, 0.00f, 0.00f, 0.00f, true },
+	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   16.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 0.85f, 0.00f, 0.00f, 0.00f, true },
+	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",16.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.72f, 0.10f, 0.35f, 0.00f, 1.00f, true },
 };
 static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
 static int gCurrentPreset = 0;
@@ -2523,12 +3539,15 @@ static void applyPreset(int idx) {
 	gOcclusionStrength = p.occlusion;
 	gSkyBlend = p.skyBlend;
 	gSkyAmbient = p.skyAmbient;
+	gFacetStrength = p.facets;
+	gEdgeStrength = p.edges;
+	gPolyGridStrength = p.polyGrid;
 	gWorldHazeSync = p.worldHaze;
 	gHasSkyAvg = false;
 	if (gMode == 0) setMode(5);
-	setVariable("TangerineTrees::Preset", p.name);
+	setConsoleVarSafe("TangerineTrees::Preset", p.name);
 	char buf[160];
-	snprintf(buf, sizeof(buf), "[%d/%d] %s — %s", idx + 1, kPresetCount, p.name, p.desc);
+	snprintf(buf, sizeof(buf), "[%d/%d] %s - %s", idx + 1, kPresetCount, p.name, p.desc);
 	print("TangerineTrees: preset %s", buf);
 }
 
@@ -2549,6 +3568,10 @@ static const char* __cdecl cmdPreset(void*, int, int argc, const char** argv) {
 	}
 	std::string q;
 	for (const char* s = arg; *s; ++s) q.push_back((char)tolower((unsigned char)*s));
+	// Friendly & backward-compatible preset aliases
+	if (q == "albedo") q = "classic";
+	if (q == "subtle") q = "competitive";
+	if (q == "capper" || q == "grid" || q == "hyper-competitive" || q == "hypercompetitive" || q == "hypercomp" || q == "poly") q = "hyper";
 	for (int i = 0; i < kPresetCount; ++i) {
 		if (strncmp(kPresets[i].name, q.c_str(), q.size()) == 0) {
 			applyPreset(i);
@@ -2565,7 +3588,7 @@ static const char* __cdecl cmdNextPreset(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
-	print("TangerineTrees presets (use TangerineTrees::Preset(1..5 | name) or NextPreset()):");
+	print("TangerineTrees presets (use TangerineTrees::Preset(1..6 | name) or NextPreset()):");
 	for (int i = 0; i < kPresetCount; ++i) {
 		char line[160];
 		snprintf(line, sizeof(line), "  %s[%d] %-12s - %s",
@@ -2576,8 +3599,14 @@ static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdReload(void*, int, int, const char**) {
-	gForceReupload = true;
-	print("TangerineTrees: queued texture array & material reload.");
+	if (gAsyncJob) {
+		InterlockedExchange(&gAsyncJob->cancel, 1);
+		gClearCacheWhenJobIdle = true;
+	} else {
+		clearImageCache();
+		gForceReupload = true;
+	}
+	print("TangerineTrees: cleared RAM cache & queued zero-stall texture reload.");
 	return "True";
 }
 
@@ -2594,17 +3623,19 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
 	char line[220];
 	snprintf(line, sizeof(line),
-		"  Mode: %s | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f occ=%.2f amb=%.2f",
+		"  Mode: %s | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f occ=%.2f amb=%.2f | fac=%.2f edg=%.2f grd=%.2f",
 		modeName(gMode), gUseHaze ? "on" : "off", gAniso,
 		gDetailStrength, gNormalStrength, gLightingStrength,
-		gSkyBlend, gOcclusionStrength, gSkyAmbient);
+		gSkyBlend, gOcclusionStrength, gSkyAmbient,
+		gFacetStrength, gEdgeStrength, gPolyGridStrength);
 	print("%s", line);
 	snprintf(line, sizeof(line),
-		"  Arrays: albedo=%s(%dx%d x%d, %d ov) | normals=%s(%d) | detail=%s | skySnap=%s",
+		"  Arrays: albedo=%s(%dx%d x%d, %d ov) | normals=%s(%d) | detail=%s | skySnap=%s | cache=%zu (%.1fMB)",
 		gHasTileArray ? "ready" : "off", gTileArrayRes, gTileArrayRes, gTileSliceCount, gOverrideCount,
 		gHasNormalArray ? "ready" : "off", gNormalOverrideCount,
 		gHasDetailArray ? "ready" : "off",
-		gHasSkyTex ? "ready" : "off");
+		gHasSkyTex ? "ready" : "off",
+		gImageCache.size(), (double)gImageCacheBytes / (1024.0 * 1024.0));
 	print("%s", line);
 	snprintf(line, sizeof(line),
 		"  Frame: sqSize=%dm verts=%d tris=%d (L0=%d L0dyn=%d Mid=%d Far=%d) | pass=%.3fms",
@@ -2639,6 +3670,9 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetOcclusion", cmdSetOcclusion, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyAmbient", cmdSetSkyAmbient, 0);
 	addCommand(console, 0, "TangerineTrees::SetWorldHaze", cmdSetWorldHaze, 0);
+	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
+	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
+	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
 	addCommand(console, 0, "TangerineTrees::Preset", cmdPreset, 0);
 	addCommand(console, 0, "TangerineTrees::NextPreset", cmdNextPreset, 0);
 	addCommand(console, 0, "TangerineTrees::ListPresets", cmdListPresets, 0);
@@ -2708,11 +3742,17 @@ static void __stdcall onFrame() {
 	if (!gStarted) {
 		if (gBootstrap == HookFailed || !*CONSOLE) return;
 		gStarted = true;
+		// Pin this DLL for process lifetime before exposing permanent hooks/commands/workers (H04).
+		HMODULE pinned = NULL;
+		GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+			(LPCSTR)&onFrame, &pinned);
 		if (gBootstrap == HookProtectionError)
 			print("TangerineTrees: could not restore endFrame page protection.");
 		addCommands();
 		setup();
 	}
+	// Reap completed background decode workers even when disabled or outside a mission (H01).
+	pollAsyncDecodeJob();
 	tickBench();
 }
 

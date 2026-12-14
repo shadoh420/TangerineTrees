@@ -58,6 +58,82 @@ static void testLogic() {
 	out.clear();
 	emitSubdividedSquare(sq, edges6, 6, verts5, haze5, 5, 1.0f, out);
 	check(out.size() == 9, "emitSubdividedSquare with 1 split edge emits 3 fan triangles");
+
+	// Verify linear-light mipmap generator preserves emitted luminance across mips (eliminates 10-15m ring!)
+	{
+		ensureSrgbLut();
+		std::vector<uint8_t> checker(16 * 16 * 4, 255);
+		for (int y = 0; y < 16; ++y) {
+			for (int x = 0; x < 16; ++x) {
+				uint8_t v = ((x ^ y) & 1) ? 224 : 32; // high-contrast checkerboard
+				size_t p = ((size_t)y * 16 + (size_t)x) * 4;
+				checker[p + 0] = v; checker[p + 1] = v; checker[p + 2] = v; checker[p + 3] = 255;
+			}
+		}
+		std::vector<std::vector<uint8_t>> mips;
+		buildLinearSrgbMipChain(checker.data(), 16, mips);
+		// Gamma average would be (224+32)/2 = 128; linear-light average is ~166!
+		check(mips.size() == 5 && mips[1][0] >= 163 && mips[1][0] <= 169 && abs((int)mips[2][0] - (int)mips[1][0]) <= 1,
+			"buildLinearSrgbMipChain preserves exact linear luminance across mip 0..4");
+	}
+
+	// Verify atomic triangle emission: an out-of-range vertex drops the whole triangle so size % 3 == 0 ALWAYS
+	{
+		std::vector<DiagVert> badOut;
+		TerrainEdge badEdges[4] = { {0, 1, 0xffff, 0}, {1, 2, 0xffff, 0}, {3, 99, 0xffff, 0}, {0, 3, 0xffff, 0} };
+		emitLevel0Square(sq, badEdges, 4, verts, haze, 4, 0.0f, badOut);
+		check((badOut.size() % 3) == 0 && badOut.size() == 0,
+			"emitLevel0Square drops invalid triangles atomically (size % 3 == 0)");
+	}
+
+	// Verify strict console float/int parsing rejects NaN/Inf/garbage (M20)
+	{
+		float fv = 0.0f;
+		int iv = 0;
+		check(!parseFiniteFloat("nan", fv) && !parseFiniteFloat("inf", fv) &&
+			!parseFiniteFloat("-inf", fv) && !parseFiniteFloat("1.5abc", fv) &&
+			parseFiniteFloat(" 0.85 ", fv) && fabsf(fv - 0.85f) < 1e-5f,
+			"parseFiniteFloat rejects NaN/Inf/garbage and parses finite floats");
+		check(!parseStrictInt("abc", iv) && !parseStrictInt("12x", iv) &&
+			parseStrictInt(" 5 ", iv) && iv == 5,
+			"parseStrictInt rejects garbage and parses strict integers");
+		const float prevDet = gDetailStrength;
+		const char* nanArgv[2] = { "SetDetail", "nan" };
+		const char* res = cmdSetDetail(NULL, 0, 2, nanArgv);
+		check(strcmp(res, "False") == 0 && gDetailStrength == prevDet,
+			"cmdSetDetail rejects NaN without poisoning gDetailStrength");
+	}
+
+	// Verify LRU cache eviction drops old epochs while preserving active map epoch
+	{
+		clearImageCache();
+		gCacheEpoch = 10;
+		CachedImage oldImg = {};
+		oldImg.w = 64; oldImg.h = 64;
+		oldImg.rgba.resize(kMaxImageCacheBytes / 2 + 1024, 1);
+		putCachedImage("old_map_tile.png", std::move(oldImg));
+		gCacheEpoch = 11;
+		CachedImage curImg = {};
+		curImg.w = 64; curImg.h = 64;
+		curImg.rgba.resize(kMaxImageCacheBytes / 2 + 1024, 2);
+		putCachedImage("cur_map_tile.png", std::move(curImg));
+		evictImageCacheIfNeeded();
+		check(gImageCache.find("old_map_tile.png") == gImageCache.end() &&
+			gImageCache.find("cur_map_tile.png") != gImageCache.end() &&
+			gImageCacheBytes <= kMaxImageCacheBytes,
+			"LRU image cache evicts old map epoch while keeping current map resident");
+		clearImageCache();
+	}
+
+	// Verify all 6 visual presets have live sky-fog sync enabled (zero white-fog regression)
+	{
+		bool allSynced = (kPresetCount == 6);
+		for (int i = 0; i < kPresetCount; ++i) {
+			if (!kPresets[i].worldHaze || kPresets[i].skyBlend < 0.60f) allSynced = false;
+		}
+		check(allSynced && kPresets[5].polyGrid >= 0.99f && kPresets[5].facets > 0.3f,
+			"all 6 built-in presets sync distant fog with live sky and preset 6 enables bold 8m grid + facets");
+	}
 }
 
 static void testOpenGL() {
@@ -161,9 +237,23 @@ static void testOpenGL() {
 	*(const char**)(fakeBlock + 0x0c) = fakeLm;
 
 	std::string emptyDir = "C:\\__nonexistent_tangerine_dir__";
+	// Hostile inherited GL_PIXEL_UNPACK_BUFFER test (M08): syncMaterialTextures must unbind, upload, and restore!
+	GLuint dummyPbo = 0;
+	if (glfn.hasPbo) {
+		glfn.glGenBuffers(1, &dummyPbo);
+		glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, dummyPbo);
+		glfn.glBufferData(GL_PIXEL_UNPACK_BUFFER, 256, NULL, GL_STREAM_DRAW);
+	}
 	syncMaterialTextures(fakeBlock, matMap.data(), fakeMatList, &emptyDir);
-	check(gHasTileArray && gTileArrayRes == 128 && gTileSliceCount == 4,
-		"syncMaterialTextures built 128x128x4 Texture2DArray + RGB444 lightmap");
+	GLint afterUnpackBuf = -1;
+	if (glfn.hasPbo) {
+		glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &afterUnpackBuf);
+		glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		glfn.glDeleteBuffers(1, &dummyPbo);
+	}
+	check(gHasTileArray && gTileArrayRes == 128 && gTileSliceCount == 4 &&
+		(!glfn.hasPbo || (GLuint)afterUnpackBuf == dummyPbo),
+		"syncMaterialTextures built 128x128x4 Texture2DArray + preserved GL_PIXEL_UNPACK_BUFFER (M08)");
 
 	glViewport(0, 0, 128, 128);
 	glMatrixMode(GL_PROJECTION);
@@ -244,6 +334,9 @@ static void testOpenGL() {
 		glfn.glUniform1f(gLocSkyBlend, 0.0f);
 		glfn.glUniform1f(gLocOcclusionStrength, 0.0f);
 		glfn.glUniform1f(gLocSkyAmbient, 0.0f);
+		glfn.glUniform1f(gLocFacetStrength, 0.0f);
+		glfn.glUniform1f(gLocEdgeStrength, 0.0f);
+		glfn.glUniform1f(gLocPolyGridStrength, 0.0f);
 		glDrawArrays(GL_TRIANGLES, 0, 6);
 		glFinish();
 
@@ -284,25 +377,75 @@ static void testOpenGL() {
 			check(abs((int)c1[0] - 123) <= 2 && abs((int)c1[1] - 95) <= 2 && abs((int)c1[2] - 45) <= 2,
 				"Mode 5 tile1 albedo * lightmap exact display-RGB match");
 
-			// Also verify Mode 5 with Steps 3, 4 & 5 (sky snapshot + atmospheric haze + occlusion) active
+			// Also verify Mode 5 with Steps 3, 4 & 5 (sky snapshot + async PBO + atmospheric haze + occlusion) active
 			glClearColor(0.55f, 0.15f, 0.72f, 1.0f); // Simulated purple sky
 			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-			captureSkySnapshot();
-			check(gHasSkyTex, "captureSkySnapshot blitted live backbuffer sky into 64x32 mipmapped FBO");
+			for (int f = 0; f < 14; ++f) captureSkySnapshot();
+			check(gHasSkyTex && gHasSkyAvg, "captureSkySnapshot + async PBO readback populated sky snapshot & haze avg");
 			glfn.glActiveTexture(GL_TEXTURE6);
 			glBindTexture(GL_TEXTURE_2D, gSkyTex);
 			glfn.glUniform1i(gLocHasSkyTex, gHasSkyTex ? 1 : 0);
-			glfn.glUniform1f(gLocDetailStrength, 1.0f);
-			glfn.glUniform1f(gLocNormalStrength, 1.0f);
-			glfn.glUniform1f(gLocLightingStrength, 1.0f);
-			glfn.glUniform1f(gLocSkyBlend, 0.78f);
-			glfn.glUniform1f(gLocOcclusionStrength, 1.0f);
-			glfn.glUniform1f(gLocSkyAmbient, 0.45f);
+			glfn.glUniform1f(gLocDetailStrength, 0.85f);
+			glfn.glUniform1f(gLocNormalStrength, 0.95f);
+			glfn.glUniform1f(gLocLightingStrength, 0.85f);
+			glfn.glUniform1f(gLocSkyBlend, 0.80f);
+			glfn.glUniform1f(gLocOcclusionStrength, 0.90f);
+			glfn.glUniform1f(gLocSkyAmbient, 0.38f);
+			glfn.glUniform1f(gLocFacetStrength, 0.0f);
+			glfn.glUniform1f(gLocEdgeStrength, 0.0f);
+			glfn.glUniform1f(gLocPolyGridStrength, 0.0f);
 			glDrawArrays(GL_TRIANGLES, 0, 6);
 			glFinish();
 			GLenum errPbr = glGetError();
 			check(errPbr == GL_NO_ERROR, "Mode 5 Steps 3+4+5 sky/atmo/occlusion pass GL_NO_ERROR");
+
+			// Also verify Preset 6 (hyper-competitive: sharp remaster + bold 8m grid + facets + triangle creases)
+			glfn.glUniform1f(gLocDetailStrength, 0.70f);
+			glfn.glUniform1f(gLocNormalStrength, 0.85f);
+			glfn.glUniform1f(gLocLightingStrength, 0.65f);
+			glfn.glUniform1f(gLocOcclusionStrength, 0.55f);
+			glfn.glUniform1f(gLocSkyBlend, 0.72f);
+			glfn.glUniform1f(gLocSkyAmbient, 0.10f);
+			glfn.glUniform1f(gLocFacetStrength, 0.55f);
+			glfn.glUniform1f(gLocEdgeStrength, 0.35f);
+			glfn.glUniform1f(gLocPolyGridStrength, 1.0f);
+			glDrawArrays(GL_TRIANGLES, 0, 6);
+			glFinish();
+			GLenum errHyper = glGetError();
+			check(errHyper == GL_NO_ERROR, "Mode 5 Preset 6 (hyper-competitive 8m grid + facets + edges) GL_NO_ERROR");
 		}
+	}
+
+	// Verify M07: captureSkySnapshot preserves separate READ vs DRAW FBO bindings
+	if (glfn.hasFboBlit && gSkyFbo) {
+		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, gSkyFbo);
+		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+		captureSkySnapshot();
+		GLint postRead = -1, postDraw = -1;
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &postRead);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &postDraw);
+		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+		check((GLuint)postRead == gSkyFbo && postDraw == 0 && glGetError() == GL_NO_ERROR,
+			"captureSkySnapshot preserves separate READ and DRAW FBO bindings (M07)");
+	}
+
+	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
+	{
+		GLuint oldProg = gTerrainProg;
+		glfn.glDeleteProgram(oldProg);
+		check(ensureGLReady() && gTerrainProg != 0 && glfn.glIsProgram(gTerrainProg),
+			"ensureGLReady rebuilds GL resources when handle is reused after context recreation (M10)");
+	}
+
+	// Verify H05: gGlFailed latches failure for the current context without retrying
+	{
+		releaseGLResources();
+		gLastContext = wglGetCurrentContext();
+		gGlFailed = true;
+		check(!ensureGLReady() && !gGlReady && gGlFailed,
+			"ensureGLReady latches failed context without retrying every frame (H05)");
+		gGlFailed = false;
+		gLastContext = NULL;
 	}
 
 	releaseGLResources();
