@@ -125,14 +125,16 @@ static void testLogic() {
 		clearImageCache();
 	}
 
-	// Verify all 6 visual presets have live sky-fog sync enabled (zero white-fog regression)
+	// Verify all 7 visual presets have live sky-fog sync enabled (zero white-fog regression)
 	{
-		bool allSynced = (kPresetCount == 6);
+		bool allSynced = (kPresetCount == 7);
 		for (int i = 0; i < kPresetCount; ++i) {
 			if (!kPresets[i].worldHaze || kPresets[i].skyBlend < 0.60f) allSynced = false;
 		}
-		check(allSynced && kPresets[5].polyGrid >= 0.99f && kPresets[5].facets > 0.3f,
-			"all 6 built-in presets sync distant fog with live sky and preset 6 enables bold 8m grid + facets");
+		check(allSynced && kPresets[5].polyGrid >= 0.99f && kPresets[5].facets > 0.3f &&
+			kPresets[6].picmip >= 4.0f && kPresets[6].saturation < 0.7f &&
+			kPresets[6].shadowLift > 0.2f && kPresets[6].polyGrid == 0.0f,
+			"all 7 built-in presets sync distant fog with live sky, preset 6=hyper grid, preset 7=picmip faded");
 	}
 }
 
@@ -337,6 +339,9 @@ static void testOpenGL() {
 		glfn.glUniform1f(gLocFacetStrength, 0.0f);
 		glfn.glUniform1f(gLocEdgeStrength, 0.0f);
 		glfn.glUniform1f(gLocPolyGridStrength, 0.0f);
+		glfn.glUniform1f(gLocPicmip, 0.0f);
+		glfn.glUniform1f(gLocSaturation, 1.0f);
+		glfn.glUniform1f(gLocShadowLift, 0.0f);
 		glDrawArrays(GL_TRIANGLES, 0, 6);
 		glFinish();
 
@@ -413,6 +418,24 @@ static void testOpenGL() {
 			glFinish();
 			GLenum errHyper = glGetError();
 			check(errHyper == GL_NO_ERROR, "Mode 5 Preset 6 (hyper-competitive 8m grid + facets + edges) GL_NO_ERROR");
+
+			// Also verify Preset 7 (picmip: Quake LOD clamp + faded matte desaturation + lifted shadows, no grid)
+			glfn.glUniform1f(gLocDetailStrength, 0.0f);
+			glfn.glUniform1f(gLocNormalStrength, 0.0f);
+			glfn.glUniform1f(gLocLightingStrength, 0.0f);
+			glfn.glUniform1f(gLocOcclusionStrength, 0.35f);
+			glfn.glUniform1f(gLocSkyBlend, 0.72f);
+			glfn.glUniform1f(gLocSkyAmbient, 0.08f);
+			glfn.glUniform1f(gLocFacetStrength, 0.42f);
+			glfn.glUniform1f(gLocEdgeStrength, 0.0f);
+			glfn.glUniform1f(gLocPolyGridStrength, 0.0f);
+			glfn.glUniform1f(gLocPicmip, 4.5f);
+			glfn.glUniform1f(gLocSaturation, 0.52f);
+			glfn.glUniform1f(gLocShadowLift, 0.45f);
+			glDrawArrays(GL_TRIANGLES, 0, 6);
+			glFinish();
+			GLenum errPicmip = glGetError();
+			check(errPicmip == GL_NO_ERROR, "Mode 5 Preset 7 (picmip LOD + fade + shadow lift, no grid) GL_NO_ERROR");
 		}
 	}
 

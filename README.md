@@ -17,10 +17,16 @@ All core terrain remaster stages (Steps 1–5) are implemented and live-verified
   - Documented live `DangerousCrossing` material usage (`42 / 184` `lush.dml` entries across 4 physical types: `SoftEarth`, `Sand`, `PackedEarth`, `Concrete`) and stock transition behavior (`lPath*` 8×8 m `PackedEarth` swath, `lNNFF` `PackedEarth`, `lCCFF` `SoftEarth`, `lCNFF` `Sand`).
 - **Step 2 — GPU `GL_TEXTURE_2D_ARRAY` Remaster Pipeline & Balanced Direct-Albedo Tiles (`Mode 5`):**
   - Verified Mode 5 stock parity at **`0.235 / 255` terrain MAE** (`99.9% <= 2/255`) with continuous oriented `textureGrad` (all 8 `flags & 7` orientations matching `0x00576a40`), `GL_CLAMP_TO_EDGE`, `1x..16x` anisotropic filtering, and exact `256×256` `RGB444` lightmap decoding (`0x00426720`, display-space modulate).
-  - Synthesized **all 146 unique `lush.dml` `512×512` tiles** (`tools/synthesize_lush_tiles.py`, 292 albedo + `_nrm.png` maps) from 7 calibrated seamless Lush material archetypes (`grass`, `loam`, `sand`, `path`, `concrete`, `mud`, `hardpan`) plus crisp weathered `lLogo1..10` concrete emblems — covering **DangerousCrossing**, **Raindance**, **Broadside**, **Blastside**, **Scarabrae**, **HammerDown**, **Peekaboo**, **TripleThreat**, and all classic Lush maps.
+  - Synthesized **all 777 unique `512×512` classic terrain tiles (1,554 albedo + `_nrm.png` maps)** across **all 6 classic Tribes 1.40 palettes**:
+    - **Lush (`lush.dml`, 146/146 tiles)** via `tools/synthesize_lush_tiles.py` — 7 calibrated seamless archetypes (`grass`, `loam`, `sand`, `path`, `concrete`, `mud`, `hardpan`) plus crisp weathered `lLogo1..10` concrete emblems (DangerousCrossing, Raindance, Broadside, Blastside, Scarabrae, HammerDown, Peekaboo, TripleThreat, etc.).
+    - **Ice (`ice.dml`, 102/102 tiles)** via `tools/synthesize_ice_tiles.py` — 4 calibrated seamless archetypes (`snow_drift`, `snow_packed`, `glacial_ice`, `alpine_rock`) with translucent turquoise subsurface ice fissures and frost-dusted snow-over-scree trails (IceRidge, Snowblind, BloodRunsCold, Valhalla, ADishBestServedCold, SeekAndDestroy, etc.).
+    - **Desert (`desert.dml`, 152/152 tiles)** via `tools/synthesize_desert_tiles.py` — 6 calibrated seamless archetypes (`sand_fine`, `sand_tan`, `sand_terracotta`, `desert_scree`, `desert_rock`, `desert_concrete`) with recessed expansion-joint concrete roads (`droad*`), weathered oxidized lane stripes, and wind-blown sand drifts across base pads (`dyyyy*`) (Desert_Of_Death, SandStorm, Fallen, TempleOfDoom, PeakPerformance, NoMan'sLand, 5_CTF).
+    - **Mars (`mars.dml`, 135/135 tiles)** via `tools/synthesize_mars_tiles.py` — 6 calibrated seamless archetypes (`mars_silt`, `mars_regolith`, `mars_red_sand`, `mars_cracked_clay`, `mars_basalt_scree`, `mars_bedrock`) with polygonal sun-baked cracked clay hardpan (`xllll*`), mottled iron-brown basalt scree (`xcccc*`), and stratified dark Martian canyon bedrock (`xrrrr*`) (Rollercoaster, StrungOut, TheRedSands, CrissCross, Siege, BloodyVengeance, 7_Retrieval).
+    - **Alien (`alien.dml`, 100/100 tiles)** via `tools/synthesize_alien_tiles.py` — 5 calibrated seamless archetypes (`alien_sand_gold`, `alien_sand_cream`, `alien_hardpan`, `alien_moss`, `alien_path_ochre`) with cracked pale alkali hardpan (`adddd*`), mossy olive turf (`agggg*`), and golden sand trails (`apath*`, `aspath*`) (AntHill, Citadels, DeathKnell, FreeForAll, NoQuarter).
+    - **Mud (`mud.dml`, 142/142 tiles)** via `tools/synthesize_mud_tiles.py` — 5 calibrated seamless archetypes (`mud_flat`, `mud_gravel`, `mud_litter`, `mud_sludge`, `mud_stone`) covering damp marsh flats, rust-orange marsh litter, glossy clumpy bog sludge (`fType=11`), and damp siltstone (KingUnderTheHill, Mudslide, 2_Weapons).
   - Optimized map upload to skip unused DML slices (`counts[i] == 0`), precompute linear-light mip chains cached in CPU RAM across Alt-Tab context recreations, and upload native-resolution overrides zero-copy.
 - **Step 3 — Multiscale World-Space Micro-Detail:**
-  - Loads 4 seamless `512×512` RGBA8 micro-detail slices (`plugins\TangerineTrees\detail\detail_{grass,sand,path,concrete}.png`) sampled in continuous world XY (`2.22 m` repeat, incommensurate with the 8 m tile grid) with linear-light modulation and smooth distance fade (`6–55 m`) so close-range ski slopes stay sharp without far-distance shimmer or brightness rings.
+  - Loads 6 seamless `512×512` RGBA8 micro-detail slices (`plugins\TangerineTrees\detail\detail_{grass,sand,path,concrete,snow,ice}.png`) sampled in continuous world XY (`2.22 m` repeat, incommensurate with the 8 m tile grid) with linear-light modulation and smooth distance fade (`6–55 m`) so close-range ski slopes stay sharp without far-distance shimmer or brightness rings.
 - **Step 4 — Per-Material Normal Maps, Roughness, Micro-AO & Stock-Anchored Lighting:**
   - Loads pixel-aligned `512×512` `<stem>_nrm.png` maps (`R=nx, G=ny, B=roughness, A=microAO`) into a second `GL_TEXTURE_2D_ARRAY` with exact inverse-Jacobian orientation rotation across all 8 `flags & 7` orientations.
   - Computes smooth area-weighted classic heightfield vertex normals directly from the live `TerrainRenderState` triangles (`computeSmoothNormals`, zero geometry change).
@@ -33,7 +39,7 @@ All core terrain remaster stages (Steps 1–5) are implemented and live-verified
   - Background Win32 WIC decode + linear-mip worker thread, dense used-only `GL_TEXTURE_2D_ARRAY` slicing (42 slices instead of 184 on DangerousCrossing), incremental 4-slice/frame GPU streaming, bounded `256 MB` LRU CPU RAM cache, reserved high GL texture IDs (`0x54540001+`), and double-buffered async PBO sky haze readback eliminate first-frame terrain stalls, Alt-Tab freezes, and GPU pipeline flushes.
   - Hardened against every applicable `MarmaladeSkies` audit class: DLL pinning (`GET_MODULE_HANDLE_EX_FLAG_PIN`), PE bounds & `VirtualQuery` executable validation, failed-context latching, reused `HGLRC` handle detection, complete GL state isolation (`GL_PIXEL_UNPACK_BUFFER`, separate RGB/alpha blend factors & equations, samplers, FBO read/draw targets, color mask, stencil, logic op), strict finite console parsing, atomic triangle emission, and GLSL spec compliance.
   - Scale-invariant macro terrain concavity occlusion eliminates LOD boundary darkening shifts.
-  - Added Preset 6 (`hyper`) with analytic world-space box-filtered `8×8 m` competitive square borders over full crisp `512×512` remastered terrain detail.
+  - Added Preset 6 (`hyper`) with analytic world-space box-filtered `8×8 m` competitive square borders over full crisp `512×512` remastered terrain detail, and Preset 7 (`picmip`) with Quake-style linear-mip simplification (`SetPicmip`), desaturation (`SetSaturation`), and shadow lift (`SetShadowLift`).
   - Added `TangerineTrees::Bench([frames], [label])` recording wall-clock avg FPS, P50/P95/P99 frame times, max spike, and avg/P99 terrain pass times.
   - Measured steady-state terrain pass on **DangerousCrossing** (`1280×720`, `16x` aniso, all 4 GPU pipelines active): **`0.16–0.20 ms` avg / `0.25 ms` P99** (~`3,482` Level-0 tris on RX 7800 XT).
 
@@ -60,6 +66,8 @@ build.cmd         :: builds TangerineTrees.dll
       detail_sand.png
       detail_path.png
       detail_concrete.png
+      detail_snow.png
+      detail_ice.png
 ```
 
 Reload textures live in-game at any time with `TangerineTrees::Reload();`.
@@ -75,9 +83,9 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetGrid(0\|1);` | Toggle anti-aliased 8 m physical square grid in diagnostic modes (default `1`) |
 | `TangerineTrees::SetHaze(0\|1);` | Toggle distance haze (default `1`) |
 | `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 arrays (default `16x`) |
-| `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`) and enable Mode 5 |
-| `TangerineTrees::NextPreset();` | Cycle through the 6 visual presets (ideal for a keybind) |
-| `TangerineTrees::ListPresets();` | Print all 6 built-in presets and mark the active one |
+| `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`) and enable Mode 5 |
+| `TangerineTrees::NextPreset();` | Cycle through the 7 visual presets (ideal for a keybind) |
+| `TangerineTrees::ListPresets();` | Print all 7 built-in presets and mark the active one |
 | `TangerineTrees::SetDetail(0..2);` | World-space close-range micro-detail strength (default `0.85`) |
 | `TangerineTrees::SetNormals(0..2);` | Tangent normal-map & micro-relief strength (default `0.95`) |
 | `TangerineTrees::SetLighting(0..2);` | Roughness specular & micro-AO strength (default `0.85`) |
@@ -89,6 +97,9 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetFacets(0..2);` | Flat per-triangle polygon face shading contrast without blurring textures (default `0.0`, `0.35` in `hyper`) |
 | `TangerineTrees::SetEdges(0..2);` | Optional inner triangle-fold diagonal crease lines (`0` = off by default) |
 | `TangerineTrees::SetPolyGrid(0..2);` | Analytic world-space `8 m` competitive square grid borders over full remastered terrain (`0` = off, `1.0` in `hyper`) |
+| `TangerineTrees::SetPicmip(0..9);` | Quake-style minimum mip LOD clamp (`0` = crisp 512px, `4.5` in `picmip`, `9` = flat single-color tiles) |
+| `TangerineTrees::SetSaturation(0..2);` | Terrain albedo saturation (`1.0` = normal, `0.52` in `picmip`, `0.0` = monochrome) |
+| `TangerineTrees::SetShadowLift(0..1);` | Shadow lift & gentle matte terrain fade for high-contrast player/projectile visibility (`0.0` = stock, `0.45` in `picmip`) |
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |

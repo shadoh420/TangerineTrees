@@ -38,6 +38,9 @@
 //  TangerineTrees::SetFacets(0..2)
 //  TangerineTrees::SetEdges(0..2)
 //  TangerineTrees::SetPolyGrid(0..2)
+//  TangerineTrees::SetPicmip(0..9)
+//  TangerineTrees::SetSaturation(0..2)
+//  TangerineTrees::SetShadowLift(0..1)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Bench([frames], [label])
 //  TangerineTrees::Reload()
@@ -1186,7 +1189,7 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform sampler2DArray uTileArray;\n"  // unit 2: NxNxC RGBA8 trilinear+aniso clamped albedo array
 "uniform sampler2D uLightMap;\n"        // unit 3: 256x256 RGB8 stock baked terrain lightmap (GL_REPEAT)
 "uniform sampler2DArray uNormalArray;\n"// unit 4: NxNxC RGBA8 (R=nx, G=ny, B=roughness, A=microAO)
-"uniform sampler2DArray uDetailArray;\n"// unit 5: 512x512x4 RGBA8 world-space micro-detail (grass,sand,path,conc)
+"uniform sampler2DArray uDetailArray;\n"// unit 5: 512x512x6 RGBA8 world-space micro-detail (grass,sand,path,conc,snow,ice)
 "uniform sampler2D uSkyTex;\n"          // unit 6: 64x32 mipmapped live rendered sky snapshot (stock or MarmaladeSkies)
 "uniform int uMode;\n"                  // 1=PhysMat, 2=Elasticity, 3=LODTier, 4=Orient/Trans, 5=Remaster
 "uniform int uHasTileArray;\n"
@@ -1211,6 +1214,9 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform float uFacetStrength;\n"
 "uniform float uEdgeStrength;\n"
 "uniform float uPolyGridStrength;\n"
+"uniform float uPicmip;\n"
+"uniform float uSaturation;\n"
+"uniform float uShadowLift;\n"
 "in vec3 vLocalPos;\n"
 "in float vHaze;\n"
 "in float vTier;\n"
@@ -1273,15 +1279,74 @@ static const char* TERRAIN_FRAG_SRC =
 "    float wConc = (1.0 - smoothstep(0.055, 0.135, chroma)) * (fType == 1 || fType == 12 || chroma < 0.07 ? 1.0 : 0.0);\n"
 "    float rg = alb.r - alb.g;\n"
 "    float rb = alb.r - alb.b;\n"
+"    float nonGreenWarm = smoothstep(0.025, 0.065, rg) * smoothstep(0.04, 0.10, rb);\n"
 "    float warmEarth = smoothstep(0.08, 0.20, rg + (alb.b - 0.28) * 0.35);\n"
+"    if (fType == 1 || fType == 10 || fType == 11 || fType == 12 || fType == 13 || fType == 14) {\n"
+"        warmEarth = max(warmEarth, nonGreenWarm);\n"
+"    }\n"
+"    if (fType == 12) {\n"
+"        // Stone / desert canyon bedrock & alpine scree: mineral grain, never grass blades.\n"
+"        wConc = max(wConc, 0.55 * nonGreenWarm);\n"
+"    }\n"
 "    float isPathHue = smoothstep(0.16, 0.26, rg) * smoothstep(0.28, 0.38, rb);\n"
-"    float pathBias = (tileClass == 2 || fType == 14) ? 1.0 : 0.0;\n"
-"    float wPath = warmEarth * max(isPathHue, pathBias * smoothstep(0.11, 0.20, rg));\n"
+"    float pathBias = (tileClass == 2 || fType == 14 || fType == 12) ? 1.0 : 0.0;\n"
+"    float wPath = warmEarth * max(isPathHue, pathBias * smoothstep(0.04, 0.14, rg));\n"
 "    float wSand = max(warmEarth - wPath, 0.0);\n"
 "    float wGrass = max(1.0 - warmEarth, 0.0);\n"
 "    vec4 w = vec4(wGrass, wSand, wPath, 0.0) * (1.0 - wConc) + vec4(0.0, 0.0, 0.0, wConc);\n"
 "    float s = w.x + w.y + w.z + w.w;\n"
 "    return (s > 1e-4) ? (w / s) : vec4(1.0, 0.0, 0.0, 0.0);\n"
+"}\n"
+"\n"
+"// Sample one terrain cell's albedo + world-XY normal/roughness/AO with seamless extrapolation\n"
+"// across natural-terrain 8m cell borders (periodic wrap on base tiles, mirror on transition tiles).\n"
+"void sampleCellPbr(ivec2 cCell, vec2 cLocalUv, vec2 dGridX, vec2 dGridY, bool wantNrm, bool isNeighbor,\n"
+"                   out vec3 outAlb, out vec2 outNrmXY, out float outRough, out float outAO, out bool outNatural) {\n"
+"    vec4 mm = texelFetch(uMatMap, cCell & 255, 0);\n"
+"    int cOrient = int(floor(mm.r * 255.0 + 0.5)) & 7;\n"
+"    int cMatIdx = int(floor(mm.g * 255.0 + 0.5));\n"
+"    int cSlice = clamp(int(floor(mm.b * 255.0 + 0.5)), 0, max(uTileSliceCount - 1, 0));\n"
+"    vec4 lut = texelFetch(uPhysLut, ivec2(cMatIdx, 0), 0);\n"
+"    int cFType = int(floor(lut.r * 255.0 + 0.5));\n"
+"    int cClass = int(floor(lut.a * 255.0 + 0.5));\n"
+"    outNatural = (cClass <= 1 && cFType != 1);\n"
+"    vec2 rawUv = authoredTileUv(cLocalUv, cOrient);\n"
+"    vec2 uv = rawUv;\n"
+"    vec2 nFlip = vec2(1.0);\n"
+"    if (isNeighbor) {\n"
+"        if (cClass == 0) {\n"
+"            uv = fract(rawUv);\n"
+"        } else {\n"
+"            uv = vec2(1.0) - abs(vec2(1.0) - mod(rawUv, 2.0));\n"
+"            if (rawUv.x < 0.0 || rawUv.x > 1.0) nFlip.x = -1.0;\n"
+"            if (rawUv.y < 0.0 || rawUv.y > 1.0) nFlip.y = -1.0;\n"
+"        }\n"
+"    }\n"
+"    vec2 duvX = authoredTileGrad(dGridX, cOrient);\n"
+"    vec2 duvY = authoredTileGrad(dGridY, cOrient);\n"
+"    vec2 sDuvX = duvX;\n"
+"    vec2 sDuvY = duvY;\n"
+"    if (uPicmip > 0.001) {\n"
+"        float tileTexW = max(float(textureSize(uTileArray, 0).x), 1.0);\n"
+"        float minStep = exp2(clamp(uPicmip, 0.0, 9.0)) / tileTexW;\n"
+"        float lenX = length(sDuvX);\n"
+"        float lenY = length(sDuvY);\n"
+"        if (lenX < minStep) sDuvX = (lenX > 1e-6) ? (sDuvX * (minStep / lenX)) : vec2(minStep, 0.0);\n"
+"        if (lenY < minStep) sDuvY = (lenY > 1e-6) ? (sDuvY * (minStep / lenY)) : vec2(0.0, minStep);\n"
+"    }\n"
+"    outAlb = textureGrad(uTileArray, vec3(uv, float(cSlice)), sDuvX, sDuvY).rgb;\n"
+"    outNrmXY = vec2(0.0);\n"
+"    outRough = 0.86;\n"
+"    outAO = 0.94;\n"
+"    if (wantNrm && uHasNormalArray != 0) {\n"
+"        vec4 ns = textureGrad(uNormalArray, vec3(uv, float(cSlice)), duvX, duvY);\n"
+"        vec2 nTex = (ns.rg * 2.0 - 1.0) * nFlip;\n"
+"        vec2 jX = authoredTileGrad(vec2(1.0, 0.0), cOrient);\n"
+"        vec2 jY = authoredTileGrad(vec2(0.0, 1.0), cOrient);\n"
+"        outNrmXY = vec2(dot(nTex, jX), dot(nTex, jY));\n"
+"        outRough = ns.b;\n"
+"        outAO = ns.a;\n"
+"    }\n"
 "}\n"
 "\n"
 "void main() {\n"
@@ -1305,27 +1370,102 @@ static const char* TERRAIN_FRAG_SRC =
 "    // Mode 5: Remaster Pipeline (Step 2 Albedo + Step 3 World Detail + Step 4 Normals/Roughness/Lighting)\n"
 "    if (uMode == 5) {\n"
 "        if (uHasTileArray == 0 || uTileSliceCount <= 0) discard;\n"
-"        int slice = clamp(denseSlice, 0, uTileSliceCount - 1);\n"
-"        vec2 uv = authoredTileUv(cellUv, orient);\n"
-"        vec2 duvX = authoredTileGrad(dGridX, orient);\n"
-"        vec2 duvY = authoredTileGrad(dGridY, orient);\n"
-"        vec3 albedo = textureGrad(uTileArray, vec3(uv, float(slice)), duvX, duvY).rgb;\n"
+"        bool wantNrm = (uNormalStrength > 0.001 || uLightingStrength > 0.001) && (uHasNormalArray != 0);\n"
+"        vec3 albedo;\n"
+"        vec2 baseNrmXY;\n"
+"        float baseRough;\n"
+"        float baseAO;\n"
+"        bool nat00;\n"
+"        sampleCellPbr(cell, cellUv, dGridX, dGridY, wantNrm, false, albedo, baseNrmXY, baseRough, baseAO, nat00);\n"
+"\n"
+"        // C1 cross-cell natural-terrain seam feathering across 8m square borders & 4-tile corners:\n"
+"        // Eliminates close-up 1st-person rotation/variant seams on high-relief rock/clay/grass while\n"
+"        // keeping roads, concrete pads, logos, and tile interiors 100% razor-sharp & untouched.\n"
+"        if (nat00 && vViewDist < 110.0) {\n"
+"            const float B = 0.16;\n"
+"            float dx = min(cellUv.x, 1.0 - cellUv.x);\n"
+"            float dy = min(cellUv.y, 1.0 - cellUv.y);\n"
+"            float bx = (dx < B) ? (0.5 * (1.0 - smoothstep(0.0, B, dx))) : 0.0;\n"
+"            float by = (dy < B) ? (0.5 * (1.0 - smoothstep(0.0, B, dy))) : 0.0;\n"
+"            if (bx > 0.001 || by > 0.001) {\n"
+"                int sx = (cellUv.x < 0.5) ? -1 : 1;\n"
+"                int sy = (cellUv.y < 0.5) ? -1 : 1;\n"
+"                float w00 = (1.0 - bx) * (1.0 - by);\n"
+"                vec3 accAlb = albedo * w00;\n"
+"                vec2 accNrm = baseNrmXY * w00;\n"
+"                float accRough = baseRough * w00;\n"
+"                float accAO = baseAO * w00;\n"
+"                float wSum = w00;\n"
+"                if (bx > 0.001) {\n"
+"                    vec3 a10; vec2 n10; float r10, o10; bool nat10;\n"
+"                    sampleCellPbr(cell + ivec2(sx, 0), cellUv - vec2(float(sx), 0.0), dGridX, dGridY, wantNrm, true, a10, n10, r10, o10, nat10);\n"
+"                    if (nat10) {\n"
+"                        float sim = 1.0 - smoothstep(0.38, 0.62, length(a10 - albedo));\n"
+"                        float w10 = bx * (1.0 - by) * sim;\n"
+"                        accAlb += a10 * w10; accNrm += n10 * w10; accRough += r10 * w10; accAO += o10 * w10; wSum += w10;\n"
+"                    }\n"
+"                }\n"
+"                if (by > 0.001) {\n"
+"                    vec3 a01; vec2 n01; float r01, o01; bool nat01;\n"
+"                    sampleCellPbr(cell + ivec2(0, sy), cellUv - vec2(0.0, float(sy)), dGridX, dGridY, wantNrm, true, a01, n01, r01, o01, nat01);\n"
+"                    if (nat01) {\n"
+"                        float sim = 1.0 - smoothstep(0.38, 0.62, length(a01 - albedo));\n"
+"                        float w01 = (1.0 - bx) * by * sim;\n"
+"                        accAlb += a01 * w01; accNrm += n01 * w01; accRough += r01 * w01; accAO += o01 * w01; wSum += w01;\n"
+"                    }\n"
+"                }\n"
+"                if (bx > 0.001 && by > 0.001) {\n"
+"                    vec3 a11; vec2 n11; float r11, o11; bool nat11;\n"
+"                    sampleCellPbr(cell + ivec2(sx, sy), cellUv - vec2(float(sx), float(sy)), dGridX, dGridY, wantNrm, true, a11, n11, r11, o11, nat11);\n"
+"                    if (nat11) {\n"
+"                        float sim = 1.0 - smoothstep(0.38, 0.62, length(a11 - albedo));\n"
+"                        float w11 = bx * by * sim;\n"
+"                        accAlb += a11 * w11; accNrm += n11 * w11; accRough += r11 * w11; accAO += o11 * w11; wSum += w11;\n"
+"                    }\n"
+"                }\n"
+"                float invW = 1.0 / max(wSum, 1e-4);\n"
+"                albedo = accAlb * invW;\n"
+"                baseNrmXY = accNrm * invW;\n"
+"                baseRough = accRough * invW;\n"
+"                baseAO = accAO * invW;\n"
+"            }\n"
+"        }\n"
 "        // Exact Tribes 1.40 lightmap UV (0x005755b0: (grid + 0.5) / 256.0) + display-space base.\n"
 "        vec3 light = texture(uLightMap, (grid + 0.5) / 256.0).rgb;\n"
+"        if (abs(uSaturation - 1.0) > 0.001) {\n"
+"            float aLum = dot(albedo, vec3(0.299, 0.587, 0.114));\n"
+"            albedo = clamp(mix(vec3(aLum), albedo, clamp(uSaturation, 0.0, 2.0)), 0.0, 1.0);\n"
+"        }\n"
+"        if (uShadowLift > 0.001) {\n"
+"            float lift = clamp(uShadowLift, 0.0, 1.0);\n"
+"            albedo = mix(albedo, vec3(0.68), lift * 0.18);\n"
+"            light = mix(light, mix(vec3(0.42), vec3(0.92), light), lift);\n"
+"        }\n"
 "\n"
 "        // Step 3: Linear-energy-neutral continuous world-space micro-detail (zero close-range brightness ring).\n"
 "        vec2 detNrmWorld = vec2(0.0);\n"
 "        float detRoughDelta = 0.0;\n"
 "        float detailFade = 1.0 - smoothstep(6.0, 55.0, vViewDist);\n"
 "        if (uHasDetailArray != 0 && uDetailStrength > 0.001 && detailFade > 0.005) {\n"
-"            vec4 dw = classifyDetailWeights(albedo, fType, tileClass);\n"
 "            // 2.22m world repeat (incommensurate with 8.0m tile grid) with smooth trilinear+aniso filtering.\n"
 "            vec2 detUv = vLocalPos.xy * 0.45;\n"
 "            vec4 acc = vec4(0.0);\n"
-"            if (dw.x > 0.01) acc += dw.x * texture(uDetailArray, vec3(detUv, 0.0));\n"
-"            if (dw.y > 0.01) acc += dw.y * texture(uDetailArray, vec3(detUv, 1.0));\n"
-"            if (dw.z > 0.01) acc += dw.z * texture(uDetailArray, vec3(detUv, 2.0));\n"
-"            if (dw.w > 0.01) acc += dw.w * texture(uDetailArray, vec3(detUv, 3.0));\n"
+"            float lumAlb = dot(albedo, vec3(0.299, 0.587, 0.114));\n"
+"            float coolCyan = min(albedo.g, albedo.b) - albedo.r;\n"
+"            float isSnowPx = (fType == 8 || fType == 9) ? smoothstep(0.55, 0.76, lumAlb) : (smoothstep(0.76, 0.86, lumAlb) * smoothstep(-0.02, 0.02, albedo.b - albedo.r));\n"
+"            float isIcePx = ((fType == 9) ? 1.0 : 0.0) * smoothstep(0.015, 0.06, coolCyan);\n"
+"            float wIceDet = (fType == 9) ? max(isIcePx, smoothstep(0.45, 0.75, lumAlb) * 0.75) : 0.0;\n"
+"            float wSnowDet = max(isSnowPx - wIceDet, 0.0);\n"
+"            float wCold = clamp(wSnowDet + wIceDet, 0.0, 1.0);\n"
+"            if (wSnowDet > 0.01) acc += wSnowDet * texture(uDetailArray, vec3(detUv, 4.0));\n"
+"            if (wIceDet > 0.01) acc += wIceDet * texture(uDetailArray, vec3(detUv, 5.0));\n"
+"            if (wCold < 0.99) {\n"
+"                vec4 dw = classifyDetailWeights(albedo, fType, tileClass) * (1.0 - wCold);\n"
+"                if (dw.x > 0.01) acc += dw.x * texture(uDetailArray, vec3(detUv, 0.0));\n"
+"                if (dw.y > 0.01) acc += dw.y * texture(uDetailArray, vec3(detUv, 1.0));\n"
+"                if (dw.z > 0.01) acc += dw.z * texture(uDetailArray, vec3(detUv, 2.0));\n"
+"                if (dw.w > 0.01) acc += dw.w * texture(uDetailArray, vec3(detUv, 3.0));\n"
+"            }\n"
 "            float detAmt = detailFade * uDetailStrength;\n"
 "            // Apply detail modulation in linear light so average emitted luminance is 100% invariant with distance!\n"
 "            vec3 albLin = pow(max(albedo, vec3(1e-4)), vec3(2.2));\n"
@@ -1344,19 +1484,9 @@ static const char* TERRAIN_FRAG_SRC =
 "            vec3 T = (dot(tRaw, tRaw) > 1e-6) ? normalize(tRaw) : vec3(0.0, 1.0, 0.0);\n"
 "            vec3 B = normalize(cross(Nmacro, T));\n"
 "\n"
-"            vec2 nWorldXY = vec2(0.0);\n"
-"            float rough = 0.86;\n"
-"            float microAO = 0.94;\n"
-"            if (uHasNormalArray != 0) {\n"
-"                vec4 ns = textureGrad(uNormalArray, vec3(uv, float(slice)), duvX, duvY);\n"
-"                vec2 nTex = ns.rg * 2.0 - 1.0;\n"
-"                // Exact inverse-Jacobian orientation transform into terrain-local XY (zero seam across 8 orients).\n"
-"                vec2 jX = authoredTileGrad(vec2(1.0, 0.0), orient);\n"
-"                vec2 jY = authoredTileGrad(vec2(0.0, 1.0), orient);\n"
-"                nWorldXY = vec2(dot(nTex, jX), dot(nTex, jY));\n"
-"                rough = clamp(ns.b + detRoughDelta, 0.25, 0.98);\n"
-"                microAO = ns.a;\n"
-"            }\n"
+"            vec2 nWorldXY = baseNrmXY;\n"
+"            float rough = clamp(baseRough + detRoughDelta, 0.25, 0.98);\n"
+"            float microAO = baseAO;\n"
 "\n"
 "            // Gently taper high-freq normal amplitude at extreme distance so hazy ridges stay silky smooth.\n"
 "            float nrmDistFade = mix(0.35, 1.0, 1.0 - smoothstep(45.0, 150.0, vViewDist));\n"
@@ -1396,7 +1526,8 @@ static const char* TERRAIN_FRAG_SRC =
 "\n"
 "            vec3 baseLin = pow(max(albedo * light * aoFactor, vec3(1e-6)), vec3(2.2));\n"
 "            vec3 litCol = pow(max(baseLin * bumpLin, vec3(1e-6)), vec3(1.0 / 2.2));\n"
-"            vec3 specTint = mix(vec3(1.04, 0.97, 0.84), albedo * 1.35 + vec3(0.15), 0.40);\n"
+"            vec3 specBase = (fType == 8 || fType == 9) ? vec3(0.92, 0.98, 1.05) : vec3(1.04, 0.97, 0.84);\n"
+"            vec3 specTint = mix(specBase, albedo * 1.35 + vec3(0.15), 0.40);\n"
 "            col = litCol + specTint * specTerm;\n"
 "        }\n"
 "\n"
@@ -1554,6 +1685,9 @@ static float gSkyAmbient = 0.38f;
 static float gFacetStrength = 0.0f;
 static float gEdgeStrength = 0.0f;
 static float gPolyGridStrength = 0.0f;
+static float gPicmip = 0.0f;
+static float gSaturation = 1.0f;
+static float gShadowLift = 0.0f;
 static bool gWorldHazeSync = true;
 static float gSkyHorizAvg[3] = { 0.5f, 0.5f, 0.5f };
 static bool gHasSkyAvg = false;
@@ -1617,6 +1751,9 @@ static GLint gLocSkyAmbient = -1;
 static GLint gLocFacetStrength = -1;
 static GLint gLocEdgeStrength = -1;
 static GLint gLocPolyGridStrength = -1;
+static GLint gLocPicmip = -1;
+static GLint gLocSaturation = -1;
+static GLint gLocShadowLift = -1;
 
 static GLuint gMatMapTex = 0;
 static GLuint gPhysLutTex = 0;
@@ -1917,6 +2054,9 @@ static bool ensureGLReady() {
 	gLocFacetStrength = glfn.glGetUniformLocation(gTerrainProg, "uFacetStrength");
 	gLocEdgeStrength = glfn.glGetUniformLocation(gTerrainProg, "uEdgeStrength");
 	gLocPolyGridStrength = glfn.glGetUniformLocation(gTerrainProg, "uPolyGridStrength");
+	gLocPicmip = glfn.glGetUniformLocation(gTerrainProg, "uPicmip");
+	gLocSaturation = glfn.glGetUniformLocation(gTerrainProg, "uSaturation");
+	gLocShadowLift = glfn.glGetUniformLocation(gTerrainProg, "uShadowLift");
 
 	gMatMapTex = TEX_ID_MATMAP;
 	gPhysLutTex = TEX_ID_PHYSLUT;
@@ -2199,12 +2339,13 @@ static void stepIncrementalGpuUpload(int maxSlicesPerStep) {
 			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 		}
 
-		// Unit 5: 4-slice world-space seamless micro-detail array
+		// Unit 5: 6-slice world-space seamless micro-detail array (grass, sand, path, concrete, snow, ice)
 		gHasDetailArray = false;
-		const CachedImage* detImgs[4] = {};
+		static const int kDetailSlices = 6;
+		const CachedImage* detImgs[kDetailSlices] = {};
 		int detRes = 0, detFound = 0;
-		for (int s = 0; s < 4; ++s) {
-			if (!gStream.detPaths[(size_t)s].empty()) {
+		for (int s = 0; s < kDetailSlices; ++s) {
+			if (s < (int)gStream.detPaths.size() && !gStream.detPaths[(size_t)s].empty()) {
 				auto it = gImageCache.find(gStream.detPaths[(size_t)s]);
 				if (it != gImageCache.end() && it->second.w == it->second.h && it->second.w >= 64) {
 					detImgs[s] = &it->second;
@@ -2216,11 +2357,11 @@ static void stepIncrementalGpuUpload(int maxSlicesPerStep) {
 		if (detFound > 0 && detRes >= 64 && detRes <= 1024) {
 			glfn.glActiveTexture(GL_TEXTURE5);
 			glBindTexture(GL_TEXTURE_2D_ARRAY, gDetailArrayTex);
-			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, detRes, detRes, 4,
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, detRes, detRes, kDetailSlices,
 				0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 			std::vector<uint8_t> detBuf((size_t)detRes * (size_t)detRes * 4);
 			std::vector<uint8_t> neutralDet((size_t)detRes * (size_t)detRes * 4, 128);
-			for (int s = 0; s < 4; ++s) {
+			for (int s = 0; s < kDetailSlices; ++s) {
 				const CachedImage* dimg = detImgs[s];
 				if (dimg && !dimg->rgba.empty()) {
 					if (dimg->w == detRes && dimg->h == detRes) {
@@ -2447,7 +2588,7 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 	gStream.stockTiles.resize((size_t)denseCount);
 	gStream.stockW.assign((size_t)denseCount, 0);
 	gStream.stockH.assign((size_t)denseCount, 0);
-	gStream.detPaths.resize(4);
+	gStream.detPaths.resize(6);
 
 	int targetRes = 128;
 	int overrideLoaded = 0;
@@ -2555,12 +2696,15 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 	gStream.overrideLoaded = overrideLoaded;
 	gStream.normalLoaded = normalLoaded;
 
-	// Scan detail textures
+	// Scan detail textures (grass, sand, path, concrete, snow, ice)
 	{
-		static const char* kDetNames[4] = { "detail_grass", "detail_sand", "detail_path", "detail_concrete" };
+		static const char* kDetNames[6] = {
+			"detail_grass", "detail_sand", "detail_path", "detail_concrete",
+			"detail_snow", "detail_ice"
+		};
 		std::map<std::string, std::string> detByStem;
 		scanOverrideTextures(getDetailTextureDir(), detByStem);
-		for (int s = 0; s < 4; ++s) {
+		for (int s = 0; s < 6; ++s) {
 			auto it = detByStem.find(kDetNames[s]);
 			if (it != detByStem.end()) gStream.detPaths[(size_t)s] = it->second;
 		}
@@ -2631,10 +2775,10 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 			missing.push_back({ gStream.nrmPaths[(size_t)d], false });
 		}
 	}
-	for (int s = 0; s < 4; ++s) {
-		if (!gStream.detPaths[(size_t)s].empty() &&
-			!isImageCachedAndFresh(gStream.detPaths[(size_t)s], false, 0)) {
-			missing.push_back({ gStream.detPaths[(size_t)s], false });
+	for (size_t s = 0; s < gStream.detPaths.size(); ++s) {
+		if (!gStream.detPaths[s].empty() &&
+			!isImageCachedAndFresh(gStream.detPaths[s], false, 0)) {
+			missing.push_back({ gStream.detPaths[s], false });
 		}
 	}
 
@@ -2986,6 +3130,9 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocFacetStrength >= 0) glfn.glUniform1f(gLocFacetStrength, gFacetStrength);
 	if (gLocEdgeStrength >= 0) glfn.glUniform1f(gLocEdgeStrength, gEdgeStrength);
 	if (gLocPolyGridStrength >= 0) glfn.glUniform1f(gLocPolyGridStrength, gPolyGridStrength);
+	if (gLocPicmip >= 0) glfn.glUniform1f(gLocPicmip, gPicmip);
+	if (gLocSaturation >= 0) glfn.glUniform1f(gLocSaturation, gSaturation);
+	if (gLocShadowLift >= 0) glfn.glUniform1f(gLocShadowLift, gShadowLift);
 
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
@@ -3413,6 +3560,42 @@ static const char* __cdecl cmdSetPolyGrid(void*, int, int argc, const char** arg
 	return "True";
 }
 
+static const char* __cdecl cmdSetPicmip(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 9.0f) v = 9.0f;
+	gPicmip = v;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.1f", gPicmip);
+	print("TangerineTrees: picmip LOD clamp = %s (0=full 512px, 9=flat 1x1)", buf);
+	return "True";
+}
+
+static const char* __cdecl cmdSetSaturation(void*, int, int argc, const char** argv) {
+	float v = 1.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 2.0f) v = 2.0f;
+	gSaturation = v;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.2f", gSaturation);
+	print("TangerineTrees: terrain saturation = %s", buf);
+	return "True";
+}
+
+static const char* __cdecl cmdSetShadowLift(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 1.0f) v = 1.0f;
+	gShadowLift = v;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.2f", gShadowLift);
+	print("TangerineTrees: terrain shadow lift & matte fade = %s", buf);
+	return "True";
+}
+
 struct BenchState {
 	bool active;
 	bool hasPrev;
@@ -3512,16 +3695,20 @@ struct VisualPreset {
 	float facets;
 	float edges;
 	float polyGrid;
+	float picmip;
+	float saturation;
+	float shadowLift;
 	bool worldHaze;
 };
 
 static const VisualPreset kPresets[] = {
-	{ "balanced",    "Natural balanced remaster (default)",               16.0f, 0.85f, 0.95f, 0.85f, 0.90f, 0.80f, 0.38f, 0.00f, 0.00f, 0.00f, true },
-	{ "punchy",      "Bold relief, deep valleys & warm mineral sheen",    16.0f, 1.25f, 1.50f, 1.40f, 1.55f, 0.85f, 0.45f, 0.00f, 0.00f, 0.00f, true },
-	{ "competitive", "Clean ski clarity, subtle slope facets, no noise",  16.0f, 0.00f, 0.45f, 0.00f, 0.35f, 0.65f, 0.10f, 0.30f, 0.00f, 0.00f, true },
-	{ "classic",     "Pure crisp 512px tiles + stock lightmap & sky fog", 16.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.78f, 0.00f, 0.00f, 0.00f, 0.00f, true },
-	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   16.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 0.85f, 0.00f, 0.00f, 0.00f, true },
-	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",16.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.72f, 0.10f, 0.35f, 0.00f, 1.00f, true },
+	{ "balanced",    "Natural balanced remaster (default)",               16.0f, 0.85f, 0.95f, 0.85f, 0.90f, 0.80f, 0.38f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "punchy",      "Bold relief, deep valleys & warm mineral sheen",    16.0f, 1.25f, 1.50f, 1.40f, 1.55f, 0.85f, 0.45f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "competitive", "Clean ski clarity, subtle slope facets, no noise",  16.0f, 0.00f, 0.45f, 0.00f, 0.35f, 0.65f, 0.10f, 0.30f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "classic",     "Pure crisp 512px tiles + stock lightmap & sky fog", 16.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.78f, 0.00f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   16.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 0.85f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",16.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.72f, 0.10f, 0.35f, 0.00f, 1.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "picmip",      "Quake picmip: faded matte ground, slope shading, no grid", 16.0f, 0.00f, 0.00f, 0.00f, 0.35f, 0.72f, 0.08f, 0.42f, 0.00f, 0.00f, 4.5f, 0.52f, 0.45f, true },
 };
 static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
 static int gCurrentPreset = 0;
@@ -3542,6 +3729,9 @@ static void applyPreset(int idx) {
 	gFacetStrength = p.facets;
 	gEdgeStrength = p.edges;
 	gPolyGridStrength = p.polyGrid;
+	gPicmip = p.picmip;
+	gSaturation = p.saturation;
+	gShadowLift = p.shadowLift;
 	gWorldHazeSync = p.worldHaze;
 	gHasSkyAvg = false;
 	if (gMode == 0) setMode(5);
@@ -3572,6 +3762,7 @@ static const char* __cdecl cmdPreset(void*, int, int argc, const char** argv) {
 	if (q == "albedo") q = "classic";
 	if (q == "subtle") q = "competitive";
 	if (q == "capper" || q == "grid" || q == "hyper-competitive" || q == "hypercompetitive" || q == "hypercomp" || q == "poly") q = "hyper";
+	if (q == "quake" || q == "flat" || q == "fade" || q == "faded" || q == "clean" || q == "low") q = "picmip";
 	for (int i = 0; i < kPresetCount; ++i) {
 		if (strncmp(kPresets[i].name, q.c_str(), q.size()) == 0) {
 			applyPreset(i);
@@ -3588,7 +3779,7 @@ static const char* __cdecl cmdNextPreset(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
-	print("TangerineTrees presets (use TangerineTrees::Preset(1..6 | name) or NextPreset()):");
+	print("TangerineTrees presets (use TangerineTrees::Preset(1..7 | name) or NextPreset()):");
 	for (int i = 0; i < kPresetCount; ++i) {
 		char line[160];
 		snprintf(line, sizeof(line), "  %s[%d] %-12s - %s",
@@ -3623,11 +3814,12 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
 	char line[220];
 	snprintf(line, sizeof(line),
-		"  Mode: %s | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f occ=%.2f amb=%.2f | fac=%.2f edg=%.2f grd=%.2f",
+		"  Mode: %s | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
 		modeName(gMode), gUseHaze ? "on" : "off", gAniso,
 		gDetailStrength, gNormalStrength, gLightingStrength,
 		gSkyBlend, gOcclusionStrength, gSkyAmbient,
-		gFacetStrength, gEdgeStrength, gPolyGridStrength);
+		gFacetStrength, gPolyGridStrength,
+		gPicmip, gSaturation, gShadowLift);
 	print("%s", line);
 	snprintf(line, sizeof(line),
 		"  Arrays: albedo=%s(%dx%d x%d, %d ov) | normals=%s(%d) | detail=%s | skySnap=%s | cache=%zu (%.1fMB)",
@@ -3673,6 +3865,9 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
+	addCommand(console, 0, "TangerineTrees::SetPicmip", cmdSetPicmip, 0);
+	addCommand(console, 0, "TangerineTrees::SetSaturation", cmdSetSaturation, 0);
+	addCommand(console, 0, "TangerineTrees::SetShadowLift", cmdSetShadowLift, 0);
 	addCommand(console, 0, "TangerineTrees::Preset", cmdPreset, 0);
 	addCommand(console, 0, "TangerineTrees::NextPreset", cmdNextPreset, 0);
 	addCommand(console, 0, "TangerineTrees::ListPresets", cmdListPresets, 0);
