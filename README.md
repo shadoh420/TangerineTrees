@@ -8,16 +8,29 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts in `Mode 0` (untouched stock renderer) and returns immediately when disabled.
 
-## Current status (`v0.2.0-remaster-base`)
+## Current status (`v0.4.0-sky-atmo`)
 
-- **Step 1 (Diagnostic & Stock Inspection) — Verified live on `DangerousCrossing`:**
-  - Confirmed pixel-exact silhouette/grid/haze alignment (`0.054 ms` pass time) alongside `MarmaladeSkies 0.5.1`.
-  - Documented live `DangerousCrossing` material usage (`42 / 184` `lush.dml` entries across 4 physical types: `SoftEarth`, `Sand`, `PackedEarth`, `Concrete`) and stock visual-vs-physical transition quirks (`lPath*` 8×8 m `PackedEarth` swath, `lNNFF` `PackedEarth`, `lCCFF` `SoftEarth`, `lCNFF` `Sand`).
-- **Milestone 2A (GPU `GL_TEXTURE_2D_ARRAY` Remaster Pipeline, `Mode 5`) — Built & live-loaded:**
-  - Uploads Tribes 1.40's live `TS::MaterialList` bitmaps (`128×128 × 184` slices) + optional hi-res PNG overrides from `plugins\TangerineTrees\textures\<stem>.png` (decoded via Windows WIC) into a single `GL_TEXTURE_2D_ARRAY` with `GL_LINEAR_MIPMAP_LINEAR`, `GL_CLAMP_TO_EDGE`, configurable anisotropic filtering (`1x..16x`), and continuous oriented `textureGrad` (all 8 `flags & 7` orientations verified against `0x00576a40`).
-  - Uploads Tribes' live `256×256` `RGB444` baked lightmap (`TerrainBlock + 0x0c`, decoded identically to `0x00426720` with `| 0x0f`) and modulates in display RGB with exact `(grid + 0.5) / 256.0` UVs.
-  - Live-tested on `DangerousCrossing` (`0.061 ms` at `16x` anisotropy) and verified in hidden OpenGL smoke tests (`0/255` RGB error on Mode 5 `albedo × lightmap` readback).
-  - **Next step:** Capture matched-camera Mode 0 vs. Mode 5 (`aniso=1x` vs `16x`) screenshots on `DangerousCrossing` for visual parity sign-off, then start Milestone 2B (remastering the first adjacent DangerousCrossing material set: `lCCCC*`, `lNNNN*`, `lFFFF*`, `lPath*`, and transitions `lCCFF`, `lFCCC`, `lCFFF`).
+All core terrain remaster stages (Steps 1–5) are implemented and live-verified on **DangerousCrossing** (`lush.dml`, `1280×720`, `AMD Radeon RX 7800 XT`):
+
+- **Step 1 — Diagnostic & Stock Inspection:**
+  - Verified pixel-exact silhouette/grid/haze alignment (`0.054 ms` pass time) alongside `MarmaladeSkies 0.5.1`.
+  - Documented live `DangerousCrossing` material usage (`42 / 184` `lush.dml` entries across 4 physical types: `SoftEarth`, `Sand`, `PackedEarth`, `Concrete`) and stock transition behavior (`lPath*` 8×8 m `PackedEarth` swath, `lNNFF` `PackedEarth`, `lCCFF` `SoftEarth`, `lCNFF` `Sand`).
+- **Step 2 — GPU `GL_TEXTURE_2D_ARRAY` Remaster Pipeline & Balanced Direct-Albedo Tiles (`Mode 5`):**
+  - Verified Mode 5 stock parity at **`0.235 / 255` terrain MAE** (`99.9% <= 2/255`) with continuous oriented `textureGrad` (all 8 `flags & 7` orientations matching `0x00576a40`), `GL_CLAMP_TO_EDGE`, `1x..16x` anisotropic filtering, and exact `256×256` `RGB444` lightmap decoding (`0x00426720`, display-space modulate).
+  - Synthesized all **42 DangerousCrossing `512×512` tiles** (`tools/synthesize_lush_tiles.py`) from 4 seamless high-res Lush material masters (`grass`, `sand`, `path`, `concrete`) + a rich earthy `loam` archetype preserving `lCCCC*`'s original worn-earth patches and exact stock transition boundaries (`lCCFF`, `lFCCC`, `lCFFF`, `lNNNN*`, `lPath*`, `lGGCC*`).
+  - Optimized map upload to skip unused DML slices (`counts[i] == 0`) and upload native-resolution overrides zero-copy.
+- **Step 3 — Multiscale World-Space Micro-Detail:**
+  - Loads 4 seamless `512×512` RGBA8 micro-detail slices (`plugins\TangerineTrees\detail\detail_{grass,sand,path,concrete}.png`) sampled in continuous world XY (`2.22 m` repeat, incommensurate with the 8 m tile grid) with smooth distance fade (`14–62 m`) so close-range ski slopes stay sharp without far-distance shimmer.
+- **Step 4 — Per-Material Normal Maps, Roughness, Micro-AO & Stock-Anchored Lighting:**
+  - Loads pixel-aligned `512×512` `<stem>_nrm.png` maps (`R=nx, G=ny, B=roughness, A=microAO`) into a second `GL_TEXTURE_2D_ARRAY` with exact inverse-Jacobian orientation rotation across all 8 `flags & 7` orientations.
+  - Computes smooth area-weighted classic heightfield vertex normals directly from the live `TerrainRenderState` triangles (`computeSmoothNormals`, zero geometry change).
+  - Applies zero-mean differential micro-relief (`ndlMicro - ndlMacro`) anchored to the stock lightmap + sun direction (`(-0.612, 0.354, 0.707)` fitted to `DangerousCrossing.ted`), per-pixel roughness specular (matte velvet grass vs. soft sunlit mineral highlights on sand & compacted dirt), and micro-AO.
+- **Step 5 — Atmospheric Perspective, Macro Terrain Occlusion & Live Sky Integration:**
+  - Captures a fast GPU-only `64×32` mipmapped snapshot of the live rendered sky (stock or any `MarmaladeSkies` shader) right before stock terrain draws, with zero coupling to `MarmaladeSkies.dll`.
+  - Adds per-vertex macro concavity/ridge terrain occlusion, chroma-limited sky-hemisphere shadow fill (preserving grass/sand/dirt readability even under strong purple skies), directional sky-matched horizon haze, and automatic world/building fog sync (`GFXSurface::setHazeColor`, `0x004207c0`) so distant bases and mountains unify cleanly under both `MarmaladeSkies` and stock skies.
+- **Step 6 — Profiling & Telemetry:**
+  - Added `TangerineTrees::Bench([frames], [label])` recording wall-clock avg FPS, P50/P95/P99 frame times, max spike, and avg/P99 terrain pass times.
+  - Measured steady-state terrain pass on **DangerousCrossing** (`1280×720`, `16x` aniso, all 4 GPU pipelines active): **`0.16–0.20 ms` avg / `0.25 ms` P99** (~`3,482` Level-0 tris on RX 7800 XT).
 
 ## Build & test
 
@@ -28,7 +41,23 @@ build.cmd check   :: builds Release\TangerineTrees.dll and runs hidden OpenGL sm
 build.cmd         :: builds TangerineTrees.dll
 ```
 
-Copy `TangerineTrees.dll` to your Tribes `plugins\` folder. Optional remastered terrain PNGs go in `plugins\TangerineTrees\textures\<stem>.png` (e.g. `lcccc.png`, `lffff.png`, `lpath1.png`) and can be reloaded live with `TangerineTrees::Reload();`.
+### Deployment layout
+
+```text
+<Tribes>\plugins\
+  TangerineTrees.dll
+  TangerineTrees\
+    textures\
+      <stem>.png        :: optional hi-res albedo override (e.g. lcccc.png, lffff.png, lpath1.png)
+      <stem>_nrm.png    :: optional matched RGBA8 normal (RG) + roughness (B) + micro-AO (A)
+    detail\
+      detail_grass.png
+      detail_sand.png
+      detail_path.png
+      detail_concrete.png
+```
+
+Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 
 ## Console commands
 
@@ -39,11 +68,20 @@ Copy `TangerineTrees.dll` to your Tribes `plugins\` folder. Optional remastered 
 | `TangerineTrees::NextMode();` | Cycle through modes `0..5` |
 | `TangerineTrees::SetAlpha(0..1);` | Diagnostic overlay opacity (default `0.55`; Mode 5 is always opaque) |
 | `TangerineTrees::SetGrid(0\|1);` | Toggle anti-aliased 8 m physical square grid in diagnostic modes (default `1`) |
-| `TangerineTrees::SetHaze(0\|1);` | Toggle Tribes distance haze matching (default `1`) |
-| `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 `Texture2DArray` (default `8x`) |
-| `TangerineTrees::Reload();` | Re-scan `plugins\TangerineTrees\textures\` and rebuild tile array & lightmap live |
+| `TangerineTrees::SetHaze(0\|1);` | Toggle distance haze (default `1`) |
+| `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 arrays (default `8x`) |
+| `TangerineTrees::SetDetail(0..2);` | World-space close-range micro-detail strength (default `1.0`) |
+| `TangerineTrees::SetNormals(0..2);` | Tangent normal-map & micro-relief strength (default `1.0`) |
+| `TangerineTrees::SetLighting(0..2);` | Roughness specular & micro-AO strength (default `1.0`) |
+| `TangerineTrees::SetSunDir(x, y, z);` | Override terrain-local sun direction vector |
+| `TangerineTrees::SetSkyBlend(0..1);` | Live sky-to-horizon atmospheric haze integration (`0` = stock haze, default `0.78`) |
+| `TangerineTrees::SetOcclusion(0..2);` | Macro terrain concavity/ridge occlusion strength (default `1.0`) |
+| `TangerineTrees::SetSkyAmbient(0..1);` | Restrained sky-hemisphere shadow fill strength (default `0.45`) |
+| `TangerineTrees::SetWorldHaze(0\|1);` | Sync Tribes' global world/building fog color with live sky haze (default `1`) |
+| `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
+| `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
-| `TangerineTrees::Info();` | Show GL version, active mode, tile array info, triangle/LOD counts, and pass timing |
+| `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
 ## Mode 1 color legend (Physical Material `fType`)
 

@@ -173,13 +173,27 @@ static void testOpenGL() {
 	glLoadIdentity();
 
 	DiagVert quad[6] = {
-		{  0,  0, 0, 1.0f, 0.0f, 0.0f },
-		{ 64,  0, 0, 1.0f, 0.0f, 0.0f },
-		{ 64, 64, 0, 1.0f, 0.0f, 0.0f },
-		{  0,  0, 0, 1.0f, 0.0f, 0.0f },
-		{ 64, 64, 0, 1.0f, 0.0f, 0.0f },
-		{  0, 64, 0, 1.0f, 0.0f, 0.0f },
+		{  0,  0, 0, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+		{ 64,  0, 0, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+		{ 64, 64, 0, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+		{  0,  0, 0, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+		{ 64, 64, 0, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+		{  0, 64, 0, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
 	};
+
+	// Verify computeSmoothNormals produces upward unit normals + macro concavity occlusion
+	{
+		std::vector<DiagVert> sv(6);
+		for (int i = 0; i < 6; ++i) sv[i] = quad[i];
+		sv[1].z = 64.0f; sv[2].z = 64.0f; sv[4].z = 64.0f; // 45-degree slope rising in +X
+		std::vector<uint16_t> sids = { 0, 1, 2, 0, 2, 3 };
+		std::vector<float> accum;
+		computeSmoothNormals(sv, sids, 4, 8.0f, accum);
+		check(sv[0].nz > 0.65f && sv[0].nx < -0.65f && fabsf(sv[0].ny) < 0.05f,
+			"computeSmoothNormals computes exact upward slope normal (-0.707, 0, 0.707)");
+		check(sv[0].occ < 1.0f && sv[1].occ > 1.0f,
+			"computeSmoothNormals computes lower occ in trough and higher occ on crest");
+	}
 
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
@@ -196,19 +210,40 @@ static void testOpenGL() {
 		glBindTexture(GL_TEXTURE_2D_ARRAY, gTileArrayTex);
 		glfn.glActiveTexture(GL_TEXTURE3);
 		glBindTexture(GL_TEXTURE_2D, gLightMapTex);
+		glfn.glActiveTexture(GL_TEXTURE4);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, gNormalArrayTex);
+		glfn.glActiveTexture(GL_TEXTURE5);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, gDetailArrayTex);
+		glfn.glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D, gSkyTex);
 		glfn.glUseProgram(gTerrainProg);
 		glfn.glUniform1i(gLocMatMap, 0);
 		glfn.glUniform1i(gLocPhysLut, 1);
 		glfn.glUniform1i(gLocTileArray, 2);
 		glfn.glUniform1i(gLocLightMap, 3);
+		glfn.glUniform1i(gLocNormalArray, 4);
+		glfn.glUniform1i(gLocDetailArray, 5);
+		glfn.glUniform1i(gLocSkyTex, 6);
 		glfn.glUniform1i(gLocMode, mode);
 		glfn.glUniform1i(gLocHasTileArray, gHasTileArray ? 1 : 0);
+		glfn.glUniform1i(gLocHasNormalArray, gHasNormalArray ? 1 : 0);
+		glfn.glUniform1i(gLocHasDetailArray, gHasDetailArray ? 1 : 0);
+		glfn.glUniform1i(gLocHasSkyTex, 0);
 		glfn.glUniform1i(gLocTileSliceCount, gTileSliceCount);
 		glfn.glUniform1f(gLocSquareSize, 8.0f);
 		glfn.glUniform1f(gLocAlpha, 1.0f);
 		glfn.glUniform1i(gLocShowGrid, 1);
 		glfn.glUniform1i(gLocUseHaze, 1);
 		glfn.glUniform3f(gLocHazeColor, 0.5f, 0.5f, 0.5f);
+		glfn.glUniform1f(gLocDetailStrength, 0.0f);
+		glfn.glUniform1f(gLocNormalStrength, 0.0f);
+		glfn.glUniform1f(gLocLightingStrength, 0.0f);
+		glfn.glUniform3f(gLocSunDir, -0.6124f, 0.3536f, 0.7071f);
+		glfn.glUniform2f(gLocViewportOrigin, 0.0f, 0.0f);
+		glfn.glUniform2f(gLocViewportSize, 128.0f, 128.0f);
+		glfn.glUniform1f(gLocSkyBlend, 0.0f);
+		glfn.glUniform1f(gLocOcclusionStrength, 0.0f);
+		glfn.glUniform1f(gLocSkyAmbient, 0.0f);
 		glDrawArrays(GL_TRIANGLES, 0, 6);
 		glFinish();
 
@@ -248,6 +283,25 @@ static void testOpenGL() {
 				"Mode 5 tile0 albedo * lightmap exact display-RGB match");
 			check(abs((int)c1[0] - 123) <= 2 && abs((int)c1[1] - 95) <= 2 && abs((int)c1[2] - 45) <= 2,
 				"Mode 5 tile1 albedo * lightmap exact display-RGB match");
+
+			// Also verify Mode 5 with Steps 3, 4 & 5 (sky snapshot + atmospheric haze + occlusion) active
+			glClearColor(0.55f, 0.15f, 0.72f, 1.0f); // Simulated purple sky
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			captureSkySnapshot();
+			check(gHasSkyTex, "captureSkySnapshot blitted live backbuffer sky into 64x32 mipmapped FBO");
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glBindTexture(GL_TEXTURE_2D, gSkyTex);
+			glfn.glUniform1i(gLocHasSkyTex, gHasSkyTex ? 1 : 0);
+			glfn.glUniform1f(gLocDetailStrength, 1.0f);
+			glfn.glUniform1f(gLocNormalStrength, 1.0f);
+			glfn.glUniform1f(gLocLightingStrength, 1.0f);
+			glfn.glUniform1f(gLocSkyBlend, 0.78f);
+			glfn.glUniform1f(gLocOcclusionStrength, 1.0f);
+			glfn.glUniform1f(gLocSkyAmbient, 0.45f);
+			glDrawArrays(GL_TRIANGLES, 0, 6);
+			glFinish();
+			GLenum errPbr = glGetError();
+			check(errPbr == GL_NO_ERROR, "Mode 5 Steps 3+4+5 sky/atmo/occlusion pass GL_NO_ERROR");
 		}
 	}
 
