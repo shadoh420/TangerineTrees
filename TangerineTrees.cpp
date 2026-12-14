@@ -35,6 +35,7 @@
 //  TangerineTrees::SetOcclusion(0..2)
 //  TangerineTrees::SetSkyAmbient(0..1)
 //  TangerineTrees::SetWorldHaze(0|1)
+//  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Bench([frames], [label])
 //  TangerineTrees::Reload()
 //  TangerineTrees::Info()
@@ -1087,7 +1088,7 @@ static int gLastActiveMode = 5;
 static float gAlpha = 0.55f;
 static bool gShowGrid = true;
 static bool gUseHaze = true;
-static float gAniso = 8.0f;
+static float gAniso = 16.0f;
 static bool gAnisoDirty = false;
 static float gDetailStrength = 1.0f;
 static float gNormalStrength = 1.0f;
@@ -2486,6 +2487,94 @@ static const char* __cdecl cmdBench(void*, int, int argc, const char** argv) {
 	return "True";
 }
 
+struct VisualPreset {
+	const char* name;
+	const char* desc;
+	float aniso;
+	float detail;
+	float normals;
+	float lighting;
+	float occlusion;
+	float skyBlend;
+	float skyAmbient;
+	bool worldHaze;
+};
+
+static const VisualPreset kPresets[] = {
+	{ "balanced",    "Natural balanced remaster (default)",         16.0f, 1.00f, 1.00f, 1.00f, 1.00f, 0.78f, 0.45f, true  },
+	{ "punchy",      "Crisp detail, stronger relief & sand sheen",  16.0f, 1.35f, 1.45f, 1.35f, 1.25f, 0.82f, 0.50f, true  },
+	{ "competitive", "Clean high-contrast ski & material clarity",  16.0f, 0.85f, 1.10f, 0.90f, 0.85f, 0.50f, 0.25f, true  },
+	{ "subtle",      "Closest to stock lighting with crisp 512px",  16.0f, 0.60f, 0.65f, 0.60f, 0.55f, 0.35f, 0.15f, true  },
+	{ "albedo",      "Pure 512px albedo + stock lightmap & haze",   16.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, false },
+};
+static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
+static int gCurrentPreset = 0;
+
+static void applyPreset(int idx) {
+	if (idx < 0) idx = 0;
+	if (idx >= kPresetCount) idx = kPresetCount - 1;
+	const VisualPreset& p = kPresets[idx];
+	gCurrentPreset = idx;
+	gAniso = p.aniso;
+	gAnisoDirty = true;
+	gDetailStrength = p.detail;
+	gNormalStrength = p.normals;
+	gLightingStrength = p.lighting;
+	gOcclusionStrength = p.occlusion;
+	gSkyBlend = p.skyBlend;
+	gSkyAmbient = p.skyAmbient;
+	gWorldHazeSync = p.worldHaze;
+	gHasSkyAvg = false;
+	if (gMode == 0) setMode(5);
+	setVariable("TangerineTrees::Preset", p.name);
+	char buf[160];
+	snprintf(buf, sizeof(buf), "[%d/%d] %s — %s", idx + 1, kPresetCount, p.name, p.desc);
+	print("TangerineTrees: preset %s", buf);
+}
+
+static const char* __cdecl cmdPreset(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1] || !argv[1][0]) {
+		char buf[160];
+		snprintf(buf, sizeof(buf), "[%d/%d] %s (use ListPresets() or Preset(1..%d|name))",
+			gCurrentPreset + 1, kPresetCount, kPresets[gCurrentPreset].name, kPresetCount);
+		print("TangerineTrees: current preset %s", buf);
+		return kPresets[gCurrentPreset].name;
+	}
+	const char* arg = argv[1];
+	char* endp = NULL;
+	long num = strtol(arg, &endp, 10);
+	if (endp && *endp == '\0' && num >= 1 && num <= kPresetCount) {
+		applyPreset((int)num - 1);
+		return kPresets[gCurrentPreset].name;
+	}
+	std::string q;
+	for (const char* s = arg; *s; ++s) q.push_back((char)tolower((unsigned char)*s));
+	for (int i = 0; i < kPresetCount; ++i) {
+		if (strncmp(kPresets[i].name, q.c_str(), q.size()) == 0) {
+			applyPreset(i);
+			return kPresets[gCurrentPreset].name;
+		}
+	}
+	print("TangerineTrees: unknown preset '%s' (run TangerineTrees::ListPresets();)", arg);
+	return "False";
+}
+
+static const char* __cdecl cmdNextPreset(void*, int, int, const char**) {
+	applyPreset((gCurrentPreset + 1) % kPresetCount);
+	return kPresets[gCurrentPreset].name;
+}
+
+static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
+	print("TangerineTrees presets (use TangerineTrees::Preset(1..5 | name) or NextPreset()):");
+	for (int i = 0; i < kPresetCount; ++i) {
+		char line[160];
+		snprintf(line, sizeof(line), "  %s[%d] %-12s - %s",
+			(i == gCurrentPreset ? "*" : " "), i + 1, kPresets[i].name, kPresets[i].desc);
+		print("%s", line);
+	}
+	return "True";
+}
+
 static const char* __cdecl cmdReload(void*, int, int, const char**) {
 	gForceReupload = true;
 	print("TangerineTrees: queued texture array & material reload.");
@@ -2550,12 +2639,16 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetOcclusion", cmdSetOcclusion, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyAmbient", cmdSetSkyAmbient, 0);
 	addCommand(console, 0, "TangerineTrees::SetWorldHaze", cmdSetWorldHaze, 0);
+	addCommand(console, 0, "TangerineTrees::Preset", cmdPreset, 0);
+	addCommand(console, 0, "TangerineTrees::NextPreset", cmdNextPreset, 0);
+	addCommand(console, 0, "TangerineTrees::ListPresets", cmdListPresets, 0);
 	addCommand(console, 0, "TangerineTrees::Bench", cmdBench, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);
 	setVariable("TangerineTrees::Version", VERSION);
 	setVariable("TangerineTrees::Mode", modeName(gMode));
+	setVariable("TangerineTrees::Preset", kPresets[gCurrentPreset].name);
 	setVariable("TangerineTrees::Enabled", "False");
 	gCommandsAdded = true;
 }

@@ -69,7 +69,10 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetAlpha(0..1);` | Diagnostic overlay opacity (default `0.55`; Mode 5 is always opaque) |
 | `TangerineTrees::SetGrid(0\|1);` | Toggle anti-aliased 8 m physical square grid in diagnostic modes (default `1`) |
 | `TangerineTrees::SetHaze(0\|1);` | Toggle distance haze (default `1`) |
-| `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 arrays (default `8x`) |
+| `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 arrays (default `16x`) |
+| `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`subtle`, `5`/`albedo`) and enable Mode 5 |
+| `TangerineTrees::NextPreset();` | Cycle through the 5 visual presets (ideal for a keybind) |
+| `TangerineTrees::ListPresets();` | Print all 5 built-in presets and mark the active one |
 | `TangerineTrees::SetDetail(0..2);` | World-space close-range micro-detail strength (default `1.0`) |
 | `TangerineTrees::SetNormals(0..2);` | Tangent normal-map & micro-relief strength (default `1.0`) |
 | `TangerineTrees::SetLighting(0..2);` | Roughness specular & micro-AO strength (default `1.0`) |
