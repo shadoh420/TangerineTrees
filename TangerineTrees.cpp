@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.5.0 — Diagnostics + Remaster + World Detail + Normal/PBR Lighting + Hardened Lifecycle):
+// Features (v0.6.0 — All 6 Palettes + Presets + C1 Seam Feathering + Auto-Enable & Saved Prefs):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -42,10 +42,16 @@
 //  TangerineTrees::SetSaturation(0..2)
 //  TangerineTrees::SetShadowLift(0..1)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
+//  TangerineTrees::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  TangerineTrees::Bench([frames], [label])
 //  TangerineTrees::Reload()
 //  TangerineTrees::Info()
 //  TangerineTrees::DumpMaterials()
+//
+// Preferences & autoexec.cs:
+//  - Starts enabled automatically (Mode 5, preset "balanced").
+//  - Loads plugins\TangerineTrees.ini first, then overlays any $pref::TangerineTrees::*
+//    variables set in config\autoexec.cs or config\ClientPrefs.cs.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -69,7 +75,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.5.0";
+static const char* VERSION = "0.6.0";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -85,6 +91,7 @@ static const float* const DEFAULT_MAT_PROPS = (const float*)0x00756b08; // [fTyp
 
 typedef void(__cdecl* PrintFn)(void* console, int level, const char* format, ...);
 typedef void(__stdcall* SetVariableFn)(const char* name, const char* value);
+typedef const char*(__stdcall* GetVariableFn)(const char* name);
 typedef const char*(__cdecl* CommandFn)(void* console, int id, int argc, const char** argv);
 typedef void(__thiscall* AddCommandFn)(void* console, int id, const char* name, CommandFn fn, int priv);
 typedef void(__thiscall* TerrainRenderFn)(void* self, void* rc);
@@ -92,6 +99,7 @@ typedef void(__thiscall* SetHazeColorFn)(void* surface, const float* rgb);
 
 static const PrintFn consolePrintf = (PrintFn)0x00403a10;
 static const SetVariableFn setVariable = (SetVariableFn)0x00403310;
+static const GetVariableFn getVariable = (GetVariableFn)0x00403400;
 static const AddCommandFn addCommand = (AddCommandFn)0x00403600;
 static const SetHazeColorFn setSurfaceHazeColor = (SetHazeColorFn)SET_HAZE_COLOR;
 
@@ -132,6 +140,7 @@ static bool isSupportedTribesExe() {
 		0x81, 0xec, 0x84, 0x00, 0x00, 0x00, 0x55, 0x8b, 0xe9, 0x8b, 0x85, 0xc0
 	};
 	static const BYTE expectedDepth[4] = { 0x8b, 0x44, 0x24, 0x04 };
+	static const BYTE expectedGetVar[7] = { 0x8b, 0x4c, 0x24, 0x04, 0x80, 0x39, 0x24 };
 	HMODULE exeMod = GetModuleHandleA(NULL);
 	if ((DWORD)(uintptr_t)exeMod != 0x400000u) return false;
 
@@ -147,15 +156,18 @@ static bool isSupportedTribesExe() {
 
 	if (!isAddressInImage(base, imgSize, TERRAIN_RENDER_ORIG, sizeof(expectedTerrain))) return false;
 	if (!isAddressInImage(base, imgSize, SET_DEPTH_MODE, sizeof(expectedDepth))) return false;
+	if (!isAddressInImage(base, imgSize, (const void*)getVariable, sizeof(expectedGetVar))) return false;
 	if (!isAddressInImage(base, imgSize, ENDFRAME_SLOT, sizeof(void*))) return false;
 	if (!isAddressInImage(base, imgSize, TERRAIN_RENDER_SLOT, sizeof(void*))) return false;
 	if (!isReadableMemoryRange(TERRAIN_RENDER_ORIG, sizeof(expectedTerrain))) return false;
 	if (!isReadableMemoryRange(SET_DEPTH_MODE, sizeof(expectedDepth))) return false;
+	if (!isReadableMemoryRange((const void*)getVariable, sizeof(expectedGetVar))) return false;
 	if (!isReadableMemoryRange(ENDFRAME_SLOT, sizeof(void*))) return false;
 	if (!isReadableMemoryRange(TERRAIN_RENDER_SLOT, sizeof(void*))) return false;
 
 	if (memcmp(TERRAIN_RENDER_ORIG, expectedTerrain, sizeof(expectedTerrain)) != 0) return false;
 	if (memcmp(SET_DEPTH_MODE, expectedDepth, sizeof(expectedDepth)) != 0) return false;
+	if (memcmp((const void*)getVariable, expectedGetVar, sizeof(expectedGetVar)) != 0) return false;
 	return true;
 }
 
@@ -1668,7 +1680,7 @@ static const char* TERRAIN_FRAG_SRC =
 // ---------------------------------------------------------------------------------------
 // Runtime state & GL resources.
 
-static int gMode = 0;          // 0=Stock, 1=PhysMat, 2=Elasticity, 3=LODTier, 4=Orient, 5=Remaster
+static int gMode = 5;          // 0=Stock, 1=PhysMat, 2=Elasticity, 3=LODTier, 4=Orient, 5=Remaster (auto-on)
 static int gLastActiveMode = 5;
 static float gAlpha = 0.55f;
 static bool gShowGrid = true;
@@ -3713,7 +3725,39 @@ static const VisualPreset kPresets[] = {
 static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
 static int gCurrentPreset = 0;
 
-static void applyPreset(int idx) {
+static void syncStatusVars() {
+	setConsoleVarSafe("TangerineTrees::Mode", modeName(gMode));
+	setConsoleVarSafe("TangerineTrees::Preset", kPresets[gCurrentPreset].name);
+	setConsoleVarSafe("TangerineTrees::Enabled", gMode > 0 ? "True" : "False");
+}
+
+static int resolvePresetIndex(const char* arg) {
+	if (!arg || !arg[0]) return -1;
+	while (*arg && isspace((unsigned char)*arg)) ++arg;
+	if (!*arg) return -1;
+	char* endp = NULL;
+	long num = strtol(arg, &endp, 10);
+	if (endp && endp != arg) {
+		while (*endp && isspace((unsigned char)*endp)) ++endp;
+		if (*endp == '\0' && num >= 1 && num <= kPresetCount) return (int)num - 1;
+	}
+	std::string q;
+	for (const char* s = arg; *s; ++s) {
+		if (!isspace((unsigned char)*s)) q.push_back((char)tolower((unsigned char)*s));
+	}
+	if (q.empty()) return -1;
+	// Friendly & backward-compatible preset aliases
+	if (q == "albedo") q = "classic";
+	if (q == "subtle") q = "competitive";
+	if (q == "capper" || q == "grid" || q == "hyper-competitive" || q == "hypercompetitive" || q == "hypercomp" || q == "poly") q = "hyper";
+	if (q == "quake" || q == "flat" || q == "fade" || q == "faded" || q == "clean" || q == "low") q = "picmip";
+	for (int i = 0; i < kPresetCount; ++i) {
+		if (strncmp(kPresets[i].name, q.c_str(), q.size()) == 0) return i;
+	}
+	return -1;
+}
+
+static void applyPresetInternal(int idx, bool announce, bool autoEnable) {
 	if (idx < 0) idx = 0;
 	if (idx >= kPresetCount) idx = kPresetCount - 1;
 	const VisualPreset& p = kPresets[idx];
@@ -3734,11 +3778,17 @@ static void applyPreset(int idx) {
 	gShadowLift = p.shadowLift;
 	gWorldHazeSync = p.worldHaze;
 	gHasSkyAvg = false;
-	if (gMode == 0) setMode(5);
-	setConsoleVarSafe("TangerineTrees::Preset", p.name);
-	char buf[160];
-	snprintf(buf, sizeof(buf), "[%d/%d] %s - %s", idx + 1, kPresetCount, p.name, p.desc);
-	print("TangerineTrees: preset %s", buf);
+	if (autoEnable && gMode == 0) setMode(5);
+	syncStatusVars();
+	if (announce) {
+		char buf[160];
+		snprintf(buf, sizeof(buf), "[%d/%d] %s - %s", idx + 1, kPresetCount, p.name, p.desc);
+		print("TangerineTrees: preset %s", buf);
+	}
+}
+
+static void applyPreset(int idx) {
+	applyPresetInternal(idx, true, true);
 }
 
 static const char* __cdecl cmdPreset(void*, int, int argc, const char** argv) {
@@ -3749,27 +3799,12 @@ static const char* __cdecl cmdPreset(void*, int, int argc, const char** argv) {
 		print("TangerineTrees: current preset %s", buf);
 		return kPresets[gCurrentPreset].name;
 	}
-	const char* arg = argv[1];
-	char* endp = NULL;
-	long num = strtol(arg, &endp, 10);
-	if (endp && *endp == '\0' && num >= 1 && num <= kPresetCount) {
-		applyPreset((int)num - 1);
+	int idx = resolvePresetIndex(argv[1]);
+	if (idx >= 0) {
+		applyPreset(idx);
 		return kPresets[gCurrentPreset].name;
 	}
-	std::string q;
-	for (const char* s = arg; *s; ++s) q.push_back((char)tolower((unsigned char)*s));
-	// Friendly & backward-compatible preset aliases
-	if (q == "albedo") q = "classic";
-	if (q == "subtle") q = "competitive";
-	if (q == "capper" || q == "grid" || q == "hyper-competitive" || q == "hypercompetitive" || q == "hypercomp" || q == "poly") q = "hyper";
-	if (q == "quake" || q == "flat" || q == "fade" || q == "faded" || q == "clean" || q == "low") q = "picmip";
-	for (int i = 0; i < kPresetCount; ++i) {
-		if (strncmp(kPresets[i].name, q.c_str(), q.size()) == 0) {
-			applyPreset(i);
-			return kPresets[gCurrentPreset].name;
-		}
-	}
-	print("TangerineTrees: unknown preset '%s' (run TangerineTrees::ListPresets();)", arg);
+	print("TangerineTrees: unknown preset '%s' (run TangerineTrees::ListPresets();)", argv[1]);
 	return "False";
 }
 
@@ -3779,13 +3814,296 @@ static const char* __cdecl cmdNextPreset(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
-	print("TangerineTrees presets (use TangerineTrees::Preset(1..7 | name) or NextPreset()):");
+	print("TangerineTrees presets (use TangerineTrees::Preset(1..7 | name), NextPreset(), Save()):");
 	for (int i = 0; i < kPresetCount; ++i) {
 		char line[160];
 		snprintf(line, sizeof(line), "  %s[%d] %-12s - %s",
 			(i == gCurrentPreset ? "*" : " "), i + 1, kPresets[i].name, kPresets[i].desc);
 		print("%s", line);
 	}
+	return "True";
+}
+
+// ---------------------------------------------------------------------------------------
+// Preferences persistence: plugins\TangerineTrees.ini + $pref::TangerineTrees::* overrides
+// (so settings work both via TangerineTrees::Save() and via config\autoexec.cs / ClientPrefs.cs).
+
+static std::string trimPrefText(const std::string& s) {
+	size_t a = 0;
+	while (a < s.size() && isspace((unsigned char)s[a])) ++a;
+	size_t b = s.size();
+	while (b > a && isspace((unsigned char)s[b - 1])) --b;
+	std::string out = s.substr(a, b - a);
+	if (out.size() >= 2 && ((out.front() == '"' && out.back() == '"') ||
+		(out.front() == '\'' && out.back() == '\''))) {
+		out = out.substr(1, out.size() - 2);
+	}
+	return out;
+}
+
+static std::string lowerAsciiStr(const std::string& s) {
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s) out.push_back((char)tolower((unsigned char)c));
+	return out;
+}
+
+static bool parseBoolText(const char* text, bool& out) {
+	if (!text) return false;
+	std::string t = lowerAsciiStr(trimPrefText(text));
+	if (t == "1" || t == "true" || t == "yes" || t == "on") { out = true; return true; }
+	if (t == "0" || t == "false" || t == "no" || t == "off") { out = false; return true; }
+	return false;
+}
+
+static void resetToDefaults() {
+	gMode = 5;
+	gLastActiveMode = 5;
+	gAlpha = 0.55f;
+	gShowGrid = true;
+	gUseHaze = true;
+	gSunDir[0] = -0.6124f;
+	gSunDir[1] = 0.3536f;
+	gSunDir[2] = 0.7071f;
+	applyPresetInternal(0, false, false);
+}
+
+static float clampFloat(float v, float lo, float hi) {
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntries) {
+	if (rawEntries.empty()) return false;
+	std::map<std::string, std::string> kv;
+	for (const auto& p : rawEntries) {
+		std::string k = lowerAsciiStr(trimPrefText(p.first));
+		std::string v = trimPrefText(p.second);
+		if (!k.empty() && !v.empty()) kv[k] = v;
+	}
+	if (kv.empty()) return false;
+
+	bool anyApplied = false;
+
+	// 1. Apply preset first so explicit per-knob overrides win regardless of file order.
+	auto itPreset = kv.find("preset");
+	if (itPreset != kv.end()) {
+		int idx = resolvePresetIndex(itPreset->second.c_str());
+		if (idx >= 0) {
+			applyPresetInternal(idx, false, false);
+			anyApplied = true;
+		}
+	}
+
+	// 2. Apply Enabled, then Mode (explicit Mode overrides Enabled).
+	auto itEnabled = kv.find("enabled");
+	if (itEnabled != kv.end()) {
+		bool en = true;
+		if (parseBoolText(itEnabled->second.c_str(), en)) {
+			gMode = en ? (gLastActiveMode > 0 ? gLastActiveMode : 5) : 0;
+			anyApplied = true;
+		}
+	}
+	auto itMode = kv.find("mode");
+	if (itMode != kv.end()) {
+		int m = 5;
+		if (parseStrictInt(itMode->second.c_str(), m)) {
+			if (m < 0) m = 0;
+			if (m > 5) m = 5;
+			gMode = m;
+			if (m > 0) gLastActiveMode = m;
+			anyApplied = true;
+		}
+	}
+
+	// 3. Apply any fine-tuning overrides.
+	float fv = 0.0f;
+	bool bv = false;
+	auto tryFloat = [&](const char* key, float& dst, float lo, float hi) -> bool {
+		auto it = kv.find(key);
+		if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+			dst = clampFloat(fv, lo, hi);
+			anyApplied = true;
+			return true;
+		}
+		return false;
+	};
+	auto tryBool = [&](const char* key, bool& dst) -> bool {
+		auto it = kv.find(key);
+		if (it != kv.end() && parseBoolText(it->second.c_str(), bv)) {
+			dst = bv;
+			anyApplied = true;
+			return true;
+		}
+		return false;
+	};
+
+	if (tryFloat("aniso", gAniso, 1.0f, 16.0f)) gAnisoDirty = true;
+	tryFloat("detail", gDetailStrength, 0.0f, 2.0f);
+	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
+	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
+	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
+	tryFloat("skyblend", gSkyBlend, 0.0f, 1.0f);
+	tryFloat("skyambient", gSkyAmbient, 0.0f, 1.0f);
+	tryFloat("facets", gFacetStrength, 0.0f, 2.0f);
+	tryFloat("edges", gEdgeStrength, 0.0f, 2.0f);
+	tryFloat("polygrid", gPolyGridStrength, 0.0f, 2.0f);
+	tryFloat("picmip", gPicmip, 0.0f, 9.0f);
+	tryFloat("saturation", gSaturation, 0.0f, 2.0f);
+	tryFloat("shadowlift", gShadowLift, 0.0f, 1.0f);
+	tryFloat("alpha", gAlpha, 0.0f, 1.0f);
+	if (tryBool("worldhaze", gWorldHazeSync)) gHasSkyAvg = false;
+	tryBool("haze", gUseHaze);
+	tryBool("grid", gShowGrid);
+
+	auto itSun = kv.find("sundir");
+	if (itSun != kv.end()) {
+		std::string s = itSun->second;
+		for (char& c : s) { if (c == ',') c = ' '; }
+		float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+		if (sscanf_s(s.c_str(), "%f %f %f", &sx, &sy, &sz) == 3 &&
+			isfinite(sx) && isfinite(sy) && isfinite(sz)) {
+			double lenSq = (double)sx * sx + (double)sy * sy + (double)sz * sz;
+			if (isfinite(lenSq) && lenSq >= 1e-8) {
+				double inv = 1.0 / sqrt(lenSq);
+				gSunDir[0] = (float)(sx * inv);
+				gSunDir[1] = (float)(sy * inv);
+				gSunDir[2] = (float)(sz * inv);
+				anyApplied = true;
+			}
+		}
+	}
+
+	syncStatusVars();
+	return anyApplied;
+}
+
+static std::string getPrefsPath() {
+	char path[MAX_PATH] = {};
+	if (gDllModule && GetModuleFileNameA(gDllModule, path, MAX_PATH) > 0) {
+		char* slash = strrchr(path, '\\');
+		if (slash) {
+			strcpy_s(slash + 1, sizeof(path) - (size_t)(slash + 1 - path), "TangerineTrees.ini");
+			return std::string(path);
+		}
+	}
+	return "TangerineTrees.ini";
+}
+
+static bool loadPrefsFromFile(const std::string& path) {
+	FILE* fp = NULL;
+	if (fopen_s(&fp, path.c_str(), "r") != 0 || !fp) return false;
+	std::map<std::string, std::string> entries;
+	char line[512];
+	while (fgets(line, sizeof(line), fp)) {
+		std::string s = trimPrefText(line);
+		if (s.empty() || s[0] == '#' || s[0] == ';' || s[0] == '[') continue;
+		if (s.size() >= 2 && s[0] == '/' && s[1] == '/') continue;
+		size_t eq = s.find('=');
+		if (eq == std::string::npos) continue;
+		std::string k = trimPrefText(s.substr(0, eq));
+		std::string v = trimPrefText(s.substr(eq + 1));
+		// Strip trailing inline comments (# or //)
+		size_t cpos = v.find("//");
+		if (cpos != std::string::npos) v = trimPrefText(v.substr(0, cpos));
+		cpos = v.find('#');
+		if (cpos != std::string::npos) v = trimPrefText(v.substr(0, cpos));
+		if (!k.empty() && !v.empty()) entries[k] = v;
+	}
+	fclose(fp);
+	return applyPrefEntries(entries);
+}
+
+static bool savePrefsToFile(const std::string& path) {
+	FILE* fp = NULL;
+	if (fopen_s(&fp, path.c_str(), "w") != 0 || !fp) return false;
+	const VisualPreset& p = kPresets[gCurrentPreset];
+	fprintf(fp, "# TangerineTrees %s settings (written by TangerineTrees::Save())\n", VERSION);
+	fprintf(fp, "# You can also override any key in config\\autoexec.cs via $pref::TangerineTrees::<Key> = ...;\n");
+	fprintf(fp, "# Example: $pref::TangerineTrees::Preset = \"picmip\";\n");
+	fprintf(fp, "[Settings]\n");
+	fprintf(fp, "Enabled=%s\n", gMode > 0 ? "true" : "false");
+	fprintf(fp, "Mode=%d\n", gMode);
+	fprintf(fp, "Preset=%s\n", p.name);
+	if (fabsf(gAniso - p.aniso) > 1e-3f) fprintf(fp, "Aniso=%.0f\n", gAniso);
+	if (fabsf(gDetailStrength - p.detail) > 1e-3f) fprintf(fp, "Detail=%.2f\n", gDetailStrength);
+	if (fabsf(gNormalStrength - p.normals) > 1e-3f) fprintf(fp, "Normals=%.2f\n", gNormalStrength);
+	if (fabsf(gLightingStrength - p.lighting) > 1e-3f) fprintf(fp, "Lighting=%.2f\n", gLightingStrength);
+	if (fabsf(gOcclusionStrength - p.occlusion) > 1e-3f) fprintf(fp, "Occlusion=%.2f\n", gOcclusionStrength);
+	if (fabsf(gSkyBlend - p.skyBlend) > 1e-3f) fprintf(fp, "SkyBlend=%.2f\n", gSkyBlend);
+	if (fabsf(gSkyAmbient - p.skyAmbient) > 1e-3f) fprintf(fp, "SkyAmbient=%.2f\n", gSkyAmbient);
+	if (fabsf(gFacetStrength - p.facets) > 1e-3f) fprintf(fp, "Facets=%.2f\n", gFacetStrength);
+	if (fabsf(gEdgeStrength - p.edges) > 1e-3f) fprintf(fp, "Edges=%.2f\n", gEdgeStrength);
+	if (fabsf(gPolyGridStrength - p.polyGrid) > 1e-3f) fprintf(fp, "PolyGrid=%.2f\n", gPolyGridStrength);
+	if (fabsf(gPicmip - p.picmip) > 1e-3f) fprintf(fp, "Picmip=%.2f\n", gPicmip);
+	if (fabsf(gSaturation - p.saturation) > 1e-3f) fprintf(fp, "Saturation=%.2f\n", gSaturation);
+	if (fabsf(gShadowLift - p.shadowLift) > 1e-3f) fprintf(fp, "ShadowLift=%.2f\n", gShadowLift);
+	if (gWorldHazeSync != p.worldHaze) fprintf(fp, "WorldHaze=%s\n", gWorldHazeSync ? "true" : "false");
+	if (!gUseHaze) fprintf(fp, "Haze=false\n");
+	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
+	if (!gShowGrid) fprintf(fp, "Grid=false\n");
+	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
+		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
+	fclose(fp);
+	return true;
+}
+
+#ifndef TANGERINE_TEST
+static bool loadPrefsFromConsoleVars() {
+	if (!*CONSOLE) return false;
+	static const char* kKeys[] = {
+		"Preset", "Enabled", "Mode",
+		"Aniso", "Detail", "Normals", "Lighting", "Occlusion",
+		"SkyBlend", "SkyAmbient", "Facets", "Edges", "PolyGrid",
+		"Picmip", "Saturation", "ShadowLift", "WorldHaze",
+		"Haze", "Alpha", "Grid", "SunDir"
+	};
+	std::map<std::string, std::string> vars;
+	for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
+		std::string fullName = std::string("$pref::TangerineTrees::") + kKeys[i];
+		const char* val = getVariable(fullName.c_str());
+		if (val && val[0]) vars[kKeys[i]] = val;
+	}
+	return applyPrefEntries(vars);
+}
+#endif
+
+static void loadAllPrefs(bool announce) {
+	resetToDefaults();
+	const std::string path = getPrefsPath();
+	bool fromIni = loadPrefsFromFile(path);
+	bool fromVars = false;
+#ifndef TANGERINE_TEST
+	fromVars = loadPrefsFromConsoleVars();
+#endif
+	syncStatusVars();
+	if (announce) {
+		const char* src = (fromIni && fromVars) ? "ini + $pref::TangerineTrees::*" :
+			(fromVars ? "$pref::TangerineTrees::*" : (fromIni ? "TangerineTrees.ini" : "defaults"));
+		char buf[160];
+		snprintf(buf, sizeof(buf), "mode=%s, preset=%s (from %s)",
+			modeName(gMode), kPresets[gCurrentPreset].name, src);
+		print("TangerineTrees: loaded prefs: %s", buf);
+	}
+}
+
+static const char* __cdecl cmdSavePrefs(void*, int, int, const char**) {
+	const std::string path = getPrefsPath();
+	if (!savePrefsToFile(path)) {
+		print("TangerineTrees: failed to save prefs to %s", path.c_str());
+		return "False";
+	}
+	print("TangerineTrees: saved prefs to %s (preset=%s)", path.c_str(), kPresets[gCurrentPreset].name);
+	return "True";
+}
+
+static const char* __cdecl cmdLoadPrefs(void*, int, int, const char**) {
+	loadAllPrefs(true);
+	return "True";
+}
+
+static const char* __cdecl cmdResetPrefs(void*, int, int, const char**) {
+	resetToDefaults();
+	print("TangerineTrees: reset to defaults (Mode 5, preset balanced). Run Save() to persist.");
 	return "True";
 }
 
@@ -3812,10 +4130,11 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	const char* ver = gGlVersionStr.empty() ? "not yet rendered" : gGlVersionStr.c_str();
 	print("TangerineTrees %s | GL: %s", VERSION, ver);
 	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
-	char line[220];
+	char line[280];
 	snprintf(line, sizeof(line),
-		"  Mode: %s | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
-		modeName(gMode), gUseHaze ? "on" : "off", gAniso,
+		"  Mode: %s | preset=%s [%d/%d] | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
+		modeName(gMode), kPresets[gCurrentPreset].name, gCurrentPreset + 1, kPresetCount,
+		gUseHaze ? "on" : "off", gAniso,
 		gDetailStrength, gNormalStrength, gLightingStrength,
 		gSkyBlend, gOcclusionStrength, gSkyAmbient,
 		gFacetStrength, gPolyGridStrength,
@@ -3871,14 +4190,17 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::Preset", cmdPreset, 0);
 	addCommand(console, 0, "TangerineTrees::NextPreset", cmdNextPreset, 0);
 	addCommand(console, 0, "TangerineTrees::ListPresets", cmdListPresets, 0);
+	addCommand(console, 0, "TangerineTrees::Save", cmdSavePrefs, 0);
+	addCommand(console, 0, "TangerineTrees::SavePrefs", cmdSavePrefs, 0);
+	addCommand(console, 0, "TangerineTrees::Load", cmdLoadPrefs, 0);
+	addCommand(console, 0, "TangerineTrees::LoadPrefs", cmdLoadPrefs, 0);
+	addCommand(console, 0, "TangerineTrees::ResetPrefs", cmdResetPrefs, 0);
 	addCommand(console, 0, "TangerineTrees::Bench", cmdBench, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);
 	setVariable("TangerineTrees::Version", VERSION);
-	setVariable("TangerineTrees::Mode", modeName(gMode));
-	setVariable("TangerineTrees::Preset", kPresets[gCurrentPreset].name);
-	setVariable("TangerineTrees::Enabled", "False");
+	syncStatusVars();
 	gCommandsAdded = true;
 }
 
@@ -3930,7 +4252,8 @@ static void setup() {
 
 	setVariable("TangerineTrees::Loaded", "True");
 	if (*CONSOLE)
-		consolePrintf(*CONSOLE, 6, "TangerineTrees %s loaded (Mode 0=Stock, Mode 1..4=Diag, Mode 5=Remaster)", VERSION);
+		consolePrintf(*CONSOLE, 6, "TangerineTrees %s loaded (Mode %s, preset %s; Save()/autoexec $pref::TangerineTrees::*)",
+			VERSION, modeName(gMode), kPresets[gCurrentPreset].name);
 }
 
 static void __stdcall onFrame() {
@@ -3944,6 +4267,7 @@ static void __stdcall onFrame() {
 		if (gBootstrap == HookProtectionError)
 			print("TangerineTrees: could not restore endFrame page protection.");
 		addCommands();
+		loadAllPrefs(false);
 		setup();
 	}
 	// Reap completed background decode workers even when disabled or outside a mission (H01).

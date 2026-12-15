@@ -2,13 +2,19 @@
 
 OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterHope 1.41 `Tribes.exe`, OpenGL only). Companion project to [MarmaladeSkies](https://github.com/shadoh420/MarmaladeSkies).
 
+## Install
+
+1. Download `TangerineTrees-v0.6.0.zip` from [Releases](https://github.com/shadoh420/TangerineTrees/releases) (or download `TangerineTrees.dll` alone to upgrade an existing install).
+2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\` and `detail\`) into your Tribes `plugins\` folder.
+3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
+
 ## Goals & constraints
 
 1. **Preserve material identity and placement.** Grass stays grass, dirt stays dirt, sand stays sand, and paths stay recognizable so gameplay properties (such as grenade bounce) remain predictable at speed.
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
-3. **Instant return to stock.** Starts in `Mode 0` (untouched stock renderer) and returns immediately when disabled.
+3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.5.0`)
+## Current status (`v0.6.0`)
 
 All core terrain remaster stages (Steps 1–5) are implemented and live-verified on **DangerousCrossing** (`lush.dml`, `1280×720`, `AMD Radeon RX 7800 XT`):
 
@@ -34,8 +40,8 @@ All core terrain remaster stages (Steps 1–5) are implemented and live-verified
 - **Step 5 — Atmospheric Perspective, Macro Terrain Occlusion & Live Sky Integration:**
   - Captures a fast GPU-only `64×32` mipmapped snapshot of the live rendered sky (stock or any `MarmaladeSkies` shader) right before stock terrain draws, with zero coupling to `MarmaladeSkies.dll`.
   - Adds per-vertex macro concavity/ridge terrain occlusion, chroma-limited sky-hemisphere shadow fill (preserving grass/sand/dirt readability even under strong purple skies), directional sky-matched horizon haze, and automatic world/building fog sync (`GFXSurface::setHazeColor`, `0x004207c0`) so distant bases and mountains unify cleanly under both `MarmaladeSkies` and stock skies.
-- **Step 6 — Polish, Zero-Stall Streaming & Audit Hardening:**
-  - Linear-light sRGB mipmaps + linear-energy world detail + zero-mean tangent-plane micro-relief + roughness-gated warm mineral specular eliminate close-range brightness rings and grass hue shifts across all presets.
+- **Step 6 — Polish, Zero-Stall Streaming, C1 Seam Feathering & Audit Hardening:**
+  - Linear-light sRGB mipmaps + linear-energy world detail + zero-mean tangent-plane micro-relief + roughness-gated warm mineral specular + C1 cross-cell natural-terrain seam feathering eliminate close-range brightness rings, grass hue shifts, and cell-edge discontinuities across all 6 palettes and presets.
   - Background Win32 WIC decode + linear-mip worker thread, dense used-only `GL_TEXTURE_2D_ARRAY` slicing (42 slices instead of 184 on DangerousCrossing), incremental 4-slice/frame GPU streaming, bounded `256 MB` LRU CPU RAM cache, reserved high GL texture IDs (`0x54540001+`), and double-buffered async PBO sky haze readback eliminate first-frame terrain stalls, Alt-Tab freezes, and GPU pipeline flushes.
   - Hardened against every applicable `MarmaladeSkies` audit class: DLL pinning (`GET_MODULE_HANDLE_EX_FLAG_PIN`), PE bounds & `VirtualQuery` executable validation, failed-context latching, reused `HGLRC` handle detection, complete GL state isolation (`GL_PIXEL_UNPACK_BUFFER`, separate RGB/alpha blend factors & equations, samplers, FBO read/draw targets, color mask, stencil, logic op), strict finite console parsing, atomic triangle emission, and GLSL spec compliance.
   - Scale-invariant macro terrain concavity occlusion eliminates LOD boundary darkening shifts.
@@ -86,6 +92,9 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`) and enable Mode 5 |
 | `TangerineTrees::NextPreset();` | Cycle through the 7 visual presets (ideal for a keybind) |
 | `TangerineTrees::ListPresets();` | Print all 7 built-in presets and mark the active one |
+| `TangerineTrees::Save();` / `SavePrefs();` | Save active mode, preset, and custom tweaks to `plugins\TangerineTrees.ini` |
+| `TangerineTrees::Load();` / `LoadPrefs();` | Reload `plugins\TangerineTrees.ini` + `$pref::TangerineTrees::*` overrides live |
+| `TangerineTrees::ResetPrefs();` | Reset runtime settings to built-in defaults (`Mode 5`, `balanced`) |
 | `TangerineTrees::SetDetail(0..2);` | World-space close-range micro-detail strength (default `0.85`) |
 | `TangerineTrees::SetNormals(0..2);` | Tangent normal-map & micro-relief strength (default `0.95`) |
 | `TangerineTrees::SetLighting(0..2);` | Roughness specular & micro-AO strength (default `0.85`) |
@@ -104,6 +113,33 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
+
+## Saving preferences & `config\autoexec.cs`
+
+Both ways work together (on startup, defaults load first, then `plugins\TangerineTrees.ini`, then any `$pref::TangerineTrees::*` console variables from `config\ClientPrefs.cs` / `config\autoexec.cs` override on top):
+
+1. **In-game save:** Tune your preset/knobs and run `TangerineTrees::Save();` — writes `plugins\TangerineTrees.ini` immediately (survives Alt+F4).
+2. **`config\autoexec.cs`:** Pin preferences using standard Tribes `$pref::` variables:
+   ```cs
+   $pref::TangerineTrees::Enabled = true;
+   $pref::TangerineTrees::Preset = "picmip";
+   // Optional per-knob overrides:
+   // $pref::TangerineTrees::Mode = 5;
+   // $pref::TangerineTrees::Aniso = 16;
+   // $pref::TangerineTrees::Detail = 0.85;
+   // $pref::TangerineTrees::Normals = 0.95;
+   // $pref::TangerineTrees::Lighting = 0.85;
+   // $pref::TangerineTrees::Occlusion = 0.90;
+   // $pref::TangerineTrees::SkyBlend = 0.80;
+   // $pref::TangerineTrees::SkyAmbient = 0.38;
+   // $pref::TangerineTrees::Facets = 0.35;
+   // $pref::TangerineTrees::PolyGrid = 1.0;
+   // $pref::TangerineTrees::Picmip = 4.5;
+   // $pref::TangerineTrees::Saturation = 0.52;
+   // $pref::TangerineTrees::ShadowLift = 0.45;
+   // $pref::TangerineTrees::WorldHaze = true;
+   ```
+   After editing `autoexec.cs` in-game, apply live with `exec("autoexec"); TangerineTrees::Load();`.
 
 ## Mode 1 color legend (Physical Material `fType`)
 

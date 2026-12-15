@@ -6,8 +6,8 @@ Normal/Roughness/Micro-AO maps (<stem>_nrm.png).
 Balanced Direct-Albedo Remaster Design (per Terrain-remaster-plan.md):
 1. All physical surface regions render directly from crisp 1024x1024 seamless PBR masters
    (ZERO 1998 blurry stock paint smears underneath).
-2. Automatically uses bespoke masters from assets\\mud_masters\\ (mud_sludge.jpg, mud_litter.jpg)
-   when present, with clean calibrated fallback to archived PBR masters so the palette is
+2. Automatically uses bespoke masters from assets\\mud_masters\\ (mud_sludge.jpg, mud_litter.jpg,
+   mud_stone.jpg) when present, with clean calibrated fallback to archived PBR masters so the palette is
    immediately playable and trivially re-synthesizable if bespoke masters are dropped in later.
 3. Preserves exact physical material boundaries and iconic Tribes Mud world landmarks:
    - D: Damp smooth olive-brown marsh earth / wet mudflat (SoftEarth, fType=13)
@@ -452,9 +452,9 @@ def main():
     targets = {
         "mud_flat":   (np.array([107.0, 88.0, 49.0], dtype=np.float32) / 255.0, 1.02),  # mdddd*
         "mud_gravel": (np.array([100.0, 84.0, 54.0], dtype=np.float32) / 255.0, 1.06),  # mgggg*
-        "mud_litter": (np.array([108.0, 80.0, 41.0], dtype=np.float32) / 255.0, 1.15),  # mllll*
-        "mud_sludge": (np.array([110.0, 92.0, 49.0], dtype=np.float32) / 255.0, 0.96),  # mssss*
-        "mud_stone":  (np.array([100.0, 86.0, 61.0], dtype=np.float32) / 255.0, 0.96),  # mtttt*
+        "mud_litter": (np.array([108.0, 80.0, 41.0], dtype=np.float32) / 255.0, 0.92 if has_bespoke_litter else 1.15),  # mllll*
+        "mud_sludge": (np.array([110.0, 92.0, 49.0], dtype=np.float32) / 255.0, 0.88 if has_bespoke_sludge else 0.96),  # mssss*
+        "mud_stone":  (np.array([100.0, 86.0, 61.0], dtype=np.float32) / 255.0, 1.28 if has_bespoke_stone else 0.96),   # mtttt*
     }
     masters_cal = {}
     surf_maps = {}

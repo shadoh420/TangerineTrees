@@ -136,6 +136,36 @@ static void testLogic() {
 			kPresets[6].shadowLift > 0.2f && kPresets[6].polyGrid == 0.0f,
 			"all 7 built-in presets sync distant fog with live sky, preset 6=hyper grid, preset 7=picmip faded");
 	}
+
+	// Verify auto-enable default (Mode 5, balanced) and ini + $pref::TangerineTrees::* persistence
+	{
+		check(gMode == 5 && gCurrentPreset == 0, "default startup is Mode 5 (Remaster), preset balanced");
+
+		applyPresetInternal(6, false, true); // picmip
+		gSkyBlend = 0.62f;                   // custom override on top of preset
+		const std::string iniPath = "Release\\test_tangerine_prefs.ini";
+		check(savePrefsToFile(iniPath), "savePrefsToFile writes clean .ini");
+
+		resetToDefaults();
+		check(gMode == 5 && gCurrentPreset == 0 && fabsf(gPicmip) < 1e-4f, "resetToDefaults restores balanced");
+
+		check(loadPrefsFromFile(iniPath), "loadPrefsFromFile reads saved .ini");
+		check(gMode == 5 && gCurrentPreset == 6 && fabsf(gPicmip - 4.5f) < 1e-3f &&
+			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
+			"ini round-trip restores preset and fine-tune override");
+
+		// Simulate $pref::TangerineTrees::* from autoexec.cs overriding .ini cleanly
+		std::map<std::string, std::string> autoexecVars;
+		autoexecVars["Preset"] = "hyper";
+		autoexecVars["Enabled"] = "false";
+		check(applyPrefEntries(autoexecVars), "applyPrefEntries applies autoexec $pref overrides");
+		check(gMode == 0 && gCurrentPreset == 5 && fabsf(gPolyGridStrength - 1.0f) < 1e-3f &&
+			fabsf(gPicmip) < 1e-3f,
+			"autoexec preset+enabled overrides .ini without leaking stale picmip");
+
+		DeleteFileA(iniPath.c_str());
+		resetToDefaults();
+	}
 }
 
 static void testOpenGL() {
