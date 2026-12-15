@@ -471,6 +471,7 @@ static void testOpenGL() {
 
 	// Verify M07: captureSkySnapshot preserves separate READ vs DRAW FBO bindings
 	if (glfn.hasFboBlit && gSkyFbo) {
+		gSkyBlitValid = false; // force actual blit path
 		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, gSkyFbo);
 		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 		captureSkySnapshot();

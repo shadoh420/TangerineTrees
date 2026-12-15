@@ -4,7 +4,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 ## Install
 
-1. Download `TangerineTrees-v0.6.0.zip` from [Releases](https://github.com/shadoh420/TangerineTrees/releases) (or download `TangerineTrees.dll` alone to upgrade an existing install).
+1. Download `TangerineTrees-v0.6.1.zip` from [Releases](https://github.com/shadoh420/TangerineTrees/releases) (or download `TangerineTrees.dll` alone to upgrade an existing install).
 2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\` and `detail\`) into your Tribes `plugins\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
@@ -14,7 +14,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.6.0`)
+## Current status (`v0.6.1`)
 
 All core terrain remaster stages (Steps 1–5) are implemented and live-verified on **DangerousCrossing** (`lush.dml`, `1280×720`, `AMD Radeon RX 7800 XT`):
 
@@ -88,7 +88,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetAlpha(0..1);` | Diagnostic overlay opacity (default `0.55`; Mode 5 is always opaque) |
 | `TangerineTrees::SetGrid(0\|1);` | Toggle anti-aliased 8 m physical square grid in diagnostic modes (default `1`) |
 | `TangerineTrees::SetHaze(0\|1);` | Toggle distance haze (default `1`) |
-| `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 arrays (default `16x`) |
+| `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 albedo array (default `8x`; normals/detail capped at `4x`) |
 | `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`) and enable Mode 5 |
 | `TangerineTrees::NextPreset();` | Cycle through the 7 visual presets (ideal for a keybind) |
 | `TangerineTrees::ListPresets();` | Print all 7 built-in presets and mark the active one |

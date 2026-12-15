@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.6.0 — All 6 Palettes + Presets + C1 Seam Feathering + Auto-Enable & Saved Prefs):
+// Features (v0.6.1 — All 6 Palettes + Presets + C1 Seam Feathering + Indexed Fast Path & Saved Prefs):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -74,7 +74,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.6.0";
+static const char* VERSION = "0.6.1";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -194,7 +194,9 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_ACTIVE_TEXTURE                   0x84E0
 #define GL_CLAMP_TO_EDGE                    0x812F
 #define GL_ARRAY_BUFFER                     0x8892
+#define GL_ELEMENT_ARRAY_BUFFER             0x8893
 #define GL_ARRAY_BUFFER_BINDING             0x8894
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING     0x8895
 #define GL_PIXEL_PACK_BUFFER                0x88EB
 #define GL_PIXEL_UNPACK_BUFFER              0x88EC
 #define GL_PIXEL_PACK_BUFFER_BINDING        0x88ED
@@ -1070,6 +1072,124 @@ static void emitSubdividedSquare(const uint16_t* sq, const TerrainEdge* edges, i
 	}
 }
 
+static inline void pushTriIdx(std::vector<uint16_t>& indices,
+	uint16_t i0, uint16_t i1, uint16_t i2, int vertCount) {
+	if ((int)i0 >= vertCount || (int)i1 >= vertCount || (int)i2 >= vertCount) return;
+	indices.push_back(i0);
+	indices.push_back(i1);
+	indices.push_back(i2);
+}
+
+static void emitLevel0SquareIdx(const uint16_t* sq, const TerrainEdge* edges, int edgeCount,
+	int vertCount, std::vector<uint16_t>& indices) {
+	if (!sq || sq[0] >= (uint32_t)edgeCount || sq[2] >= (uint32_t)edgeCount) return;
+	uint16_t v[4];
+	v[0] = edges[sq[0]].v0;
+	v[1] = edges[sq[0]].v1;
+	v[3] = edges[sq[2]].v0;
+	v[2] = edges[sq[2]].v1;
+	const uint8_t sqFlags = *((const uint8_t*)sq + 0x0e);
+	if (sqFlags & 1) {
+		uint16_t tmp = v[0];
+		v[0] = v[1]; v[1] = v[2]; v[2] = v[3]; v[3] = tmp;
+	}
+	pushTriIdx(indices, v[0], v[1], v[2], vertCount);
+	pushTriIdx(indices, v[0], v[2], v[3], vertCount);
+}
+
+static void emitSubdividedSquareIdx(const uint16_t* sq, const TerrainEdge* edges, int edgeCount,
+	int vertCount, std::vector<uint16_t>& indices) {
+	if (!sq) return;
+	uint16_t loopVerts[512];
+	int loopCount = 0;
+	const uint8_t sqFlags = *((const uint8_t*)sq + 0x0e);
+	for (int c = 0; c < 4; ++c) {
+		const int side = (sqFlags & 1) ? ((c + 1) & 3) : c;
+		uint32_t stack[64];
+		int sp = 0;
+		uint32_t eIdx = sq[side];
+		int guard = 0;
+		while (guard++ < 512) {
+			if (eIdx >= (uint32_t)edgeCount) break;
+			const TerrainEdge& e = edges[eIdx];
+			if (e.midV > 0xfffdu) {
+				const uint16_t vIdx = (side < 2) ? e.v0 : e.v1;
+				if (loopCount < 512) loopVerts[loopCount++] = vIdx;
+				if (sp == 0) break;
+				eIdx = stack[--sp];
+			} else {
+				const uint32_t child = e.childEdge;
+				if (sp >= 64) break;
+				if (side < 2) { stack[sp++] = child + 1; eIdx = child; }
+				else { stack[sp++] = child; eIdx = child + 1; }
+			}
+		}
+	}
+	if (loopCount < 3) return;
+	for (int k = 1; k + 1 < loopCount; ++k) {
+		pushTriIdx(indices, loopVerts[0], loopVerts[k], loopVerts[k + 1], vertCount);
+	}
+}
+
+static inline float fastHorizLen(float dx, float dy, float minLen) {
+	float len;
+	if (dx == 0.0f) len = fabsf(dy);
+	else if (dy == 0.0f) len = fabsf(dx);
+	else len = sqrtf(dx * dx + dy * dy);
+	return len > minLen ? len : minLen;
+}
+
+// Indexed smooth normal + concavity computation directly into unique-vertex buffer (zero scatter pass).
+static void computeSmoothNormalsIndexed(std::vector<DiagVert>& uVerts, const std::vector<uint16_t>& indices,
+	int vertCount, float squareSize, std::vector<float>& accum) {
+	if (indices.empty() || vertCount <= 0 || (int)uVerts.size() < vertCount) return;
+	accum.assign((size_t)vertCount * 5, 0.0f);
+	const float minLen = (std::max)(squareSize, 1.0f);
+	const size_t n = indices.size();
+	for (size_t i = 0; i + 2 < n; i += 3) {
+		const uint16_t i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+		const DiagVert& a = uVerts[i0];
+		const DiagVert& b = uVerts[i1];
+		const DiagVert& c = uVerts[i2];
+		const float e1x = b.x - a.x, e1y = b.y - a.y, e1z = b.z - a.z;
+		const float e2x = c.x - a.x, e2y = c.y - a.y, e2z = c.z - a.z;
+		const float e3x = c.x - b.x, e3y = c.y - b.y, e3z = c.z - b.z;
+		float fnx = e1y * e2z - e1z * e2y;
+		float fny = e1z * e2x - e1x * e2z;
+		float fnz = e1x * e2y - e1y * e2x;
+		if (fnz < 0.0f) { fnx = -fnx; fny = -fny; fnz = -fnz; }
+
+		const float sAB = e1z / fastHorizLen(e1x, e1y, minLen);
+		const float sAC = e2z / fastHorizLen(e2x, e2y, minLen);
+		const float sBC = e3z / fastHorizLen(e3x, e3y, minLen);
+
+		float* p0 = &accum[(size_t)i0 * 5];
+		p0[0] += fnx; p0[1] += fny; p0[2] += fnz; p0[3] += sAB + sAC; p0[4] += 2.0f;
+		float* p1 = &accum[(size_t)i1 * 5];
+		p1[0] += fnx; p1[1] += fny; p1[2] += fnz; p1[3] += -sAB + sBC; p1[4] += 2.0f;
+		float* p2 = &accum[(size_t)i2 * 5];
+		p2[0] += fnx; p2[1] += fny; p2[2] += fnz; p2[3] += -sAC - sBC; p2[4] += 2.0f;
+	}
+	for (int v = 0; v < vertCount; ++v) {
+		const float* p = &accum[(size_t)v * 5];
+		DiagVert& dst = uVerts[v];
+		const float len2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+		if (len2 > 1e-10f) {
+			const float inv = 1.0f / sqrtf(len2);
+			dst.nx = p[0] * inv; dst.ny = p[1] * inv; dst.nz = p[2] * inv;
+		} else {
+			dst.nx = 0.0f; dst.ny = 0.0f; dst.nz = 1.0f;
+		}
+		float occ = 1.0f;
+		if (p[4] > 0.5f) {
+			occ = 1.0f - (p[3] / p[4]) * 0.45f;
+			if (occ < 0.78f) occ = 0.78f;
+			if (occ > 1.07f) occ = 1.07f;
+		}
+		dst.occ = occ;
+	}
+}
+
 // Compute smooth area-weighted classic heightfield vertex normals AND scale-invariant macro
 // terrain concavity/ridge occlusion directly from the exact emitted TerrainRenderState mesh.
 static void computeSmoothNormals(std::vector<DiagVert>& verts, const std::vector<uint16_t>& ids,
@@ -1093,12 +1213,9 @@ static void computeSmoothNormals(std::vector<DiagVert>& verts, const std::vector
 		if (fnz < 0.0f) { fnx = -fnx; fny = -fny; fnz = -fnz; }
 
 		// Normalize vertical delta by horizontal edge length so concavity is identical across L0, Mid & Far LODs!
-		const float invAB = 1.0f / (std::max)(sqrtf(e1x * e1x + e1y * e1y), minLen);
-		const float invAC = 1.0f / (std::max)(sqrtf(e2x * e2x + e2y * e2y), minLen);
-		const float invBC = 1.0f / (std::max)(sqrtf(e3x * e3x + e3y * e3y), minLen);
-		const float sAB = e1z * invAB;
-		const float sAC = e2z * invAC;
-		const float sBC = e3z * invBC;
+		const float sAB = e1z / fastHorizLen(e1x, e1y, minLen);
+		const float sAC = e2z / fastHorizLen(e2x, e2y, minLen);
+		const float sBC = e3z / fastHorizLen(e3x, e3y, minLen);
 
 		const uint16_t i0 = ids[i], i1 = ids[i + 1], i2 = ids[i + 2];
 		if ((int)i0 < vertCount) {
@@ -1386,8 +1503,9 @@ static const char* TERRAIN_FRAG_SRC =
 "        // C1 cross-cell natural-terrain seam feathering across 8m square borders & 4-tile corners:\n"
 "        // Eliminates close-up 1st-person rotation/variant seams on high-relief rock/clay/grass while\n"
 "        // keeping roads, concrete pads, logos, and tile interiors 100% razor-sharp & untouched.\n"
-"        if (nat00 && vViewDist < 110.0) {\n"
-"            const float B = 0.16;\n"
+"        // Fast-path skips anisotropic neighbor fetches whenever an identical seamless base tile borders itself.\n"
+"        if (nat00 && vViewDist < 70.0) {\n"
+"            const float B = 0.12;\n"
 "            float dx = min(cellUv.x, 1.0 - cellUv.x);\n"
 "            float dy = min(cellUv.y, 1.0 - cellUv.y);\n"
 "            float bx = (dx < B) ? (0.5 * (1.0 - smoothstep(0.0, B, dx))) : 0.0;\n"
@@ -1395,44 +1513,71 @@ static const char* TERRAIN_FRAG_SRC =
 "            if (bx > 0.001 || by > 0.001) {\n"
 "                int sx = (cellUv.x < 0.5) ? -1 : 1;\n"
 "                int sy = (cellUv.y < 0.5) ? -1 : 1;\n"
-"                float w00 = (1.0 - bx) * (1.0 - by);\n"
-"                vec3 accAlb = albedo * w00;\n"
-"                vec2 accNrm = baseNrmXY * w00;\n"
-"                float accRough = baseRough * w00;\n"
-"                float accAO = baseAO * w00;\n"
-"                float wSum = w00;\n"
+"                bool wantNbrNrm = wantNrm && (vViewDist < 55.0);\n"
+"                float wSelf = (1.0 - bx) * (1.0 - by);\n"
+"                vec3 accAlb = vec3(0.0);\n"
+"                vec2 accNrm = vec2(0.0);\n"
+"                float accRough = 0.0;\n"
+"                float accAO = 0.0;\n"
+"                float wNbr = 0.0;\n"
 "                if (bx > 0.001) {\n"
-"                    vec3 a10; vec2 n10; float r10, o10; bool nat10;\n"
-"                    sampleCellPbr(cell + ivec2(sx, 0), cellUv - vec2(float(sx), 0.0), dGridX, dGridY, wantNrm, true, a10, n10, r10, o10, nat10);\n"
-"                    if (nat10) {\n"
-"                        float sim = 1.0 - smoothstep(0.38, 0.62, length(a10 - albedo));\n"
-"                        float w10 = bx * (1.0 - by) * sim;\n"
-"                        accAlb += a10 * w10; accNrm += n10 * w10; accRough += r10 * w10; accAO += o10 * w10; wSum += w10;\n"
+"                    ivec2 nc = cell + ivec2(sx, 0);\n"
+"                    vec4 nmm = texelFetch(uMatMap, nc & 255, 0);\n"
+"                    int nOrient = int(floor(nmm.r * 255.0 + 0.5)) & 7;\n"
+"                    int nMatIdx = int(floor(nmm.g * 255.0 + 0.5));\n"
+"                    if (tileClass == 0 && nMatIdx == matIdx && nOrient == orient) {\n"
+"                        wSelf += bx * (1.0 - by);\n"
+"                    } else {\n"
+"                        vec3 a10; vec2 n10; float r10, o10; bool nat10;\n"
+"                        sampleCellPbr(nc, cellUv - vec2(float(sx), 0.0), dGridX, dGridY, wantNbrNrm, true, a10, n10, r10, o10, nat10);\n"
+"                        if (nat10) {\n"
+"                            float sim = 1.0 - smoothstep(0.38, 0.62, length(a10 - albedo));\n"
+"                            float w10 = bx * (1.0 - by) * sim;\n"
+"                            accAlb += a10 * w10; accNrm += n10 * w10; accRough += r10 * w10; accAO += o10 * w10; wNbr += w10;\n"
+"                        }\n"
 "                    }\n"
 "                }\n"
 "                if (by > 0.001) {\n"
-"                    vec3 a01; vec2 n01; float r01, o01; bool nat01;\n"
-"                    sampleCellPbr(cell + ivec2(0, sy), cellUv - vec2(0.0, float(sy)), dGridX, dGridY, wantNrm, true, a01, n01, r01, o01, nat01);\n"
-"                    if (nat01) {\n"
-"                        float sim = 1.0 - smoothstep(0.38, 0.62, length(a01 - albedo));\n"
-"                        float w01 = (1.0 - bx) * by * sim;\n"
-"                        accAlb += a01 * w01; accNrm += n01 * w01; accRough += r01 * w01; accAO += o01 * w01; wSum += w01;\n"
+"                    ivec2 nc = cell + ivec2(0, sy);\n"
+"                    vec4 nmm = texelFetch(uMatMap, nc & 255, 0);\n"
+"                    int nOrient = int(floor(nmm.r * 255.0 + 0.5)) & 7;\n"
+"                    int nMatIdx = int(floor(nmm.g * 255.0 + 0.5));\n"
+"                    if (tileClass == 0 && nMatIdx == matIdx && nOrient == orient) {\n"
+"                        wSelf += (1.0 - bx) * by;\n"
+"                    } else {\n"
+"                        vec3 a01; vec2 n01; float r01, o01; bool nat01;\n"
+"                        sampleCellPbr(nc, cellUv - vec2(0.0, float(sy)), dGridX, dGridY, wantNbrNrm, true, a01, n01, r01, o01, nat01);\n"
+"                        if (nat01) {\n"
+"                            float sim = 1.0 - smoothstep(0.38, 0.62, length(a01 - albedo));\n"
+"                            float w01 = (1.0 - bx) * by * sim;\n"
+"                            accAlb += a01 * w01; accNrm += n01 * w01; accRough += r01 * w01; accAO += o01 * w01; wNbr += w01;\n"
+"                        }\n"
 "                    }\n"
 "                }\n"
 "                if (bx > 0.001 && by > 0.001) {\n"
-"                    vec3 a11; vec2 n11; float r11, o11; bool nat11;\n"
-"                    sampleCellPbr(cell + ivec2(sx, sy), cellUv - vec2(float(sx), float(sy)), dGridX, dGridY, wantNrm, true, a11, n11, r11, o11, nat11);\n"
-"                    if (nat11) {\n"
-"                        float sim = 1.0 - smoothstep(0.38, 0.62, length(a11 - albedo));\n"
-"                        float w11 = bx * by * sim;\n"
-"                        accAlb += a11 * w11; accNrm += n11 * w11; accRough += r11 * w11; accAO += o11 * w11; wSum += w11;\n"
+"                    ivec2 nc = cell + ivec2(sx, sy);\n"
+"                    vec4 nmm = texelFetch(uMatMap, nc & 255, 0);\n"
+"                    int nOrient = int(floor(nmm.r * 255.0 + 0.5)) & 7;\n"
+"                    int nMatIdx = int(floor(nmm.g * 255.0 + 0.5));\n"
+"                    if (tileClass == 0 && nMatIdx == matIdx && nOrient == orient) {\n"
+"                        wSelf += bx * by;\n"
+"                    } else {\n"
+"                        vec3 a11; vec2 n11; float r11, o11; bool nat11;\n"
+"                        sampleCellPbr(nc, cellUv - vec2(float(sx), float(sy)), dGridX, dGridY, wantNbrNrm, true, a11, n11, r11, o11, nat11);\n"
+"                        if (nat11) {\n"
+"                            float sim = 1.0 - smoothstep(0.38, 0.62, length(a11 - albedo));\n"
+"                            float w11 = bx * by * sim;\n"
+"                            accAlb += a11 * w11; accNrm += n11 * w11; accRough += r11 * w11; accAO += o11 * w11; wNbr += w11;\n"
+"                        }\n"
 "                    }\n"
 "                }\n"
-"                float invW = 1.0 / max(wSum, 1e-4);\n"
-"                albedo = accAlb * invW;\n"
-"                baseNrmXY = accNrm * invW;\n"
-"                baseRough = accRough * invW;\n"
-"                baseAO = accAO * invW;\n"
+"                if (wNbr > 1e-5) {\n"
+"                    float invW = 1.0 / max(wSelf + wNbr, 1e-4);\n"
+"                    albedo = (albedo * wSelf + accAlb) * invW;\n"
+"                    baseNrmXY = (baseNrmXY * wSelf + accNrm) * invW;\n"
+"                    baseRough = (baseRough * wSelf + accRough) * invW;\n"
+"                    baseAO = (baseAO * wSelf + accAO) * invW;\n"
+"                }\n"
 "            }\n"
 "        }\n"
 "        // Exact Tribes 1.40 lightmap UV (0x005755b0: (grid + 0.5) / 256.0) + display-space base.\n"
@@ -1678,7 +1823,7 @@ static int gLastActiveMode = 5;
 static float gAlpha = 0.55f;
 static bool gShowGrid = true;
 static bool gUseHaze = true;
-static float gAniso = 16.0f;
+static float gAniso = 8.0f;
 static bool gAnisoDirty = false;
 static float gDetailStrength = 0.85f;
 static float gNormalStrength = 0.95f;
@@ -1697,6 +1842,12 @@ static bool gWorldHazeSync = true;
 static float gSkyHorizAvg[3] = { 0.5f, 0.5f, 0.5f };
 static bool gHasSkyAvg = false;
 static unsigned int gSkyAvgFrame = 0;
+static LARGE_INTEGER gSkySnapFreq = {};
+static LARGE_INTEGER gLastSkyBlitTick = {};
+static LARGE_INTEGER gLastSkyPboTick = {};
+static bool gSkyBlitValid = false;
+static bool gSkyPboTimerInit = false;
+static GLint gLastSkyVp[2] = { 0, 0 };
 static GLuint gSkyPbo[2] = { 0, 0 };
 static bool gSkyPboPrimed[2] = { false, false };
 static int gSkyPboIdx = 0;
@@ -1779,7 +1930,9 @@ static int gNormalOverrideCount = 0;
 
 static GLuint gVao = 0;
 static GLuint gVbo = 0;
+static GLuint gEbo = 0;
 static size_t gVboCapacityVerts = 0;
+static size_t gEboCapacityIndices = 0;
 
 static const void* gLastBlock = NULL;
 static const uint8_t* gLastMatMap = NULL;
@@ -1813,6 +1966,7 @@ static bool gClearCacheWhenJobIdle = false;
 
 static std::vector<DiagVert> gVerts;
 static std::vector<uint16_t> gVertIds;
+static std::vector<uint16_t> gIndices;
 static std::vector<float> gSmoothNormals;
 static MaterialRecord gMatRecords[256];
 static int gMatListCount = 0;
@@ -1886,8 +2040,10 @@ static GLuint buildProgram(const char* vsrc, const char* fsrc) {
 static void resetGLHandlesForNewContext() {
 	gTerrainProg = 0;
 	gVbo = 0;
+	gEbo = 0;
 	gVao = 0;
 	gVboCapacityVerts = 0;
+	gEboCapacityIndices = 0;
 	gMatMapTex = 0;
 	gPhysLutTex = 0;
 	gTileArrayTex = 0;
@@ -1900,6 +2056,9 @@ static void resetGLHandlesForNewContext() {
 	gSkyPboPrimed[0] = gSkyPboPrimed[1] = false;
 	gSkyPboIdx = 0;
 	gHasSkyAvg = false;
+	gSkyBlitValid = false;
+	gSkyPboTimerInit = false;
+	gLastSkyVp[0] = gLastSkyVp[1] = 0;
 	gHasTileArray = false;
 	gHasNormalArray = false;
 	gHasDetailArray = false;
@@ -1922,6 +2081,7 @@ static void releaseGLResources() {
 	if (gGlReady) {
 		if (gTerrainProg) glfn.glDeleteProgram(gTerrainProg);
 		if (gVbo) glfn.glDeleteBuffers(1, &gVbo);
+		if (gEbo) glfn.glDeleteBuffers(1, &gEbo);
 		if (gVao) glfn.glDeleteVertexArrays(1, &gVao);
 		if (gMatMapTex) glDeleteTextures(1, &gMatMapTex);
 		if (gPhysLutTex) glDeleteTextures(1, &gPhysLutTex);
@@ -2120,8 +2280,10 @@ static bool ensureGLReady() {
 
 	glfn.glGenVertexArrays(1, &gVao);
 	glfn.glGenBuffers(1, &gVbo);
+	glfn.glGenBuffers(1, &gEbo);
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
+	glfn.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gEbo);
 	glfn.glEnableVertexAttribArray(0);
 	glfn.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(DiagVert), (const void*)0);
 	glfn.glEnableVertexAttribArray(1);
@@ -2143,13 +2305,33 @@ static bool ensureGLReady() {
 
 // Fast GPU-only downsample (~0.015 ms) of the live rendered sky (stock or MarmaladeSkies)
 // taken immediately before stock terrain draws into the viewport backbuffer.
+// Rate-limited to ~60 Hz blit/mipmap and ~10 Hz async PBO readback so uncapped high-FPS
+// loops avoid hundreds of swapchain resolves and PBO maps per second.
 static void captureSkySnapshot() {
-	gHasSkyTex = false;
-	if (!glfn.hasFboBlit || !gSkyFbo || !gSkyTex) return;
+	if (!glfn.hasFboBlit || !gSkyFbo || !gSkyTex) {
+		gHasSkyTex = false;
+		gSkyBlitValid = false;
+		return;
+	}
 
 	GLint vp[4] = { 0, 0, 0, 0 };
 	glGetIntegerv(GL_VIEWPORT, vp);
 	if (vp[2] < 16 || vp[3] < 16) return;
+
+	if (gSkySnapFreq.QuadPart == 0) QueryPerformanceFrequency(&gSkySnapFreq);
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	const bool vpChanged = (vp[2] != gLastSkyVp[0] || vp[3] != gLastSkyVp[1]);
+	const double sinceBlitMs = (gSkyBlitValid && gSkySnapFreq.QuadPart > 0)
+		? ((double)(now.QuadPart - gLastSkyBlitTick.QuadPart) * 1000.0 / (double)gSkySnapFreq.QuadPart)
+		: 1e9;
+	if (gSkyBlitValid && !vpChanged && sinceBlitMs < 16.0) {
+		gHasSkyTex = true;
+		return;
+	}
+	gLastSkyBlitTick = now;
+	gLastSkyVp[0] = vp[2];
+	gLastSkyVp[1] = vp[3];
 
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevActive = GL_TEXTURE0, prevTex6 = 0;
 	GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -2172,9 +2354,15 @@ static void captureSkySnapshot() {
 	glBindTexture(GL_TEXTURE_2D, gSkyTex);
 	glfn.glGenerateMipmap(GL_TEXTURE_2D);
 
-	// Read back the tiny 4x2 mip (level 4 = 32 bytes) via double-buffered async PBO (zero GPU stall!)
+	// Read back the tiny 4x2 mip (level 4 = 32 bytes) via double-buffered async PBO at ~10 Hz
 	// to sync Tribes' global world fog color (buildings/bases/bridges) with the live sky.
-	if (gWorldHazeSync && (!gHasSkyAvg || (++gSkyAvgFrame % 6) == 0)) {
+	const double sincePboMs = (gSkyPboTimerInit && gSkySnapFreq.QuadPart > 0)
+		? ((double)(now.QuadPart - gLastSkyPboTick.QuadPart) * 1000.0 / (double)gSkySnapFreq.QuadPart)
+		: 1e9;
+	if (gWorldHazeSync && (!gHasSkyAvg || sincePboMs >= 100.0)) {
+		gLastSkyPboTick = now;
+		gSkyPboTimerInit = true;
+		++gSkyAvgFrame;
 		GLint prevPackAlign = 4, prevPackRowLen = 0, prevPackSkipPix = 0, prevPackSkipRows = 0;
 		glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlign);
 		glGetIntegerv(GL_PACK_ROW_LENGTH, &prevPackRowLen);
@@ -2256,12 +2444,14 @@ static void captureSkySnapshot() {
 
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex6);
 	glfn.glActiveTexture((GLenum)prevActive);
+	gSkyBlitValid = true;
 	gHasSkyTex = true;
 }
 
 static void applyAnisoToTileArray() {
 	if (glfn.maxAniso > 1.0f) {
 		float clamped = (std::max)(1.0f, (std::min)(glfn.maxAniso, gAniso));
+		float auxAniso = (std::min)(clamped, 4.0f);
 		if (gHasTileArray && gTileArrayTex) {
 			glfn.glActiveTexture(GL_TEXTURE2);
 			glBindTexture(GL_TEXTURE_2D_ARRAY, gTileArrayTex);
@@ -2270,12 +2460,12 @@ static void applyAnisoToTileArray() {
 		if (gHasNormalArray && gNormalArrayTex) {
 			glfn.glActiveTexture(GL_TEXTURE4);
 			glBindTexture(GL_TEXTURE_2D_ARRAY, gNormalArrayTex);
-			glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, clamped);
+			glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, auxAniso);
 		}
 		if (gHasDetailArray && gDetailArrayTex) {
 			glfn.glActiveTexture(GL_TEXTURE5);
 			glBindTexture(GL_TEXTURE_2D_ARRAY, gDetailArrayTex);
-			glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, clamped);
+			glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, auxAniso);
 		}
 	}
 	gAnisoDirty = false;
@@ -2912,53 +3102,107 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	QueryPerformanceCounter(&t0);
 
 	// Collect exact stock geometry across all 3 LOD tiers from TerrainRenderState.
+	// Fast indexed path for Mode 5 (when triangle edge lines are off, i.e. all 7 presets):
+	// uploads only unique vertices (~6x smaller VBO + 6x fewer vertex shader invocations).
+	const bool useIndexed = (gMode == 5 && gEdgeStrength <= 0.001f && vertCount <= 65535 && gEbo != 0);
+	const bool needSmoothNormals = (gMode == 5 &&
+		(gNormalStrength > 0.001f || gLightingStrength > 0.001f || gOcclusionStrength > 0.001f || gFacetStrength > 0.001f));
+
 	gVerts.clear();
-	gVerts.reserve(24576);
 	gVertIds.clear();
-	gVertIds.reserve(24576);
+	gIndices.clear();
 
 	int l0Count = 0;
 	const int bucketCount = *(const int*)(trs + 0x5860);
 	const void* const* buckets = *(const void* const* const*)(trs + 0x5870);
-	if (buckets && bucketCount > 0 && bucketCount <= 256) {
-		for (int b = 0; b < bucketCount; ++b) {
-			const char* bucket = (const char*)buckets[b];
-			if (!bucket) continue;
-			const int sqN = *(const int*)(bucket + 0x04);
-			const uint16_t* const* sqList = *(const uint16_t* const* const*)(bucket + 0x14);
-			if (!sqList || sqN <= 0 || sqN > 65536) continue;
-			for (int s = 0; s < sqN; ++s) {
-				emitLevel0Square(sqList[s], edges, edgeCount, verts, hazeVals, vertCount, 0.0f, gVerts, &gVertIds);
-				l0Count++;
-			}
-		}
-	}
-
 	const int l0DynCount = *(const int*)(trs + 0x5874);
 	const uint16_t* const* l0DynList = *(const uint16_t* const* const*)(trs + 0x5884);
-	if (l0DynList && l0DynCount > 0 && l0DynCount <= 65536) {
-		for (int s = 0; s < l0DynCount; ++s) {
-			emitLevel0Square(l0DynList[s], edges, edgeCount, verts, hazeVals, vertCount, 0.0f, gVerts, &gVertIds);
-		}
-	}
-
 	const int midCount = *(const int*)(trs + 0x589c);
 	const uint16_t* const* midList = *(const uint16_t* const* const*)(trs + 0x58ac);
-	if (midList && midCount > 0 && midCount <= 65536) {
-		for (int s = 0; s < midCount; ++s) {
-			emitSubdividedSquare(midList[s], edges, edgeCount, verts, hazeVals, vertCount, 1.0f, gVerts, &gVertIds);
-		}
-	}
-
 	const int farCount = *(const int*)(trs + 0x5888);
 	const uint16_t* const* farList = *(const uint16_t* const* const*)(trs + 0x5898);
-	if (farList && farCount > 0 && farCount <= 65536) {
-		for (int s = 0; s < farCount; ++s) {
-			emitSubdividedSquare(farList[s], edges, edgeCount, verts, hazeVals, vertCount, 2.0f, gVerts, &gVertIds);
+
+	if (useIndexed) {
+		gIndices.reserve(24576);
+		if (buckets && bucketCount > 0 && bucketCount <= 256) {
+			for (int b = 0; b < bucketCount; ++b) {
+				const char* bucket = (const char*)buckets[b];
+				if (!bucket) continue;
+				const int sqN = *(const int*)(bucket + 0x04);
+				const uint16_t* const* sqList = *(const uint16_t* const* const*)(bucket + 0x14);
+				if (!sqList || sqN <= 0 || sqN > 65536) continue;
+				for (int s = 0; s < sqN; ++s) {
+					emitLevel0SquareIdx(sqList[s], edges, edgeCount, vertCount, gIndices);
+					l0Count++;
+				}
+			}
+		}
+		if (l0DynList && l0DynCount > 0 && l0DynCount <= 65536) {
+			for (int s = 0; s < l0DynCount; ++s) {
+				emitLevel0SquareIdx(l0DynList[s], edges, edgeCount, vertCount, gIndices);
+			}
+		}
+		if (midList && midCount > 0 && midCount <= 65536) {
+			for (int s = 0; s < midCount; ++s) {
+				emitSubdividedSquareIdx(midList[s], edges, edgeCount, vertCount, gIndices);
+			}
+		}
+		if (farList && farCount > 0 && farCount <= 65536) {
+			for (int s = 0; s < farCount; ++s) {
+				emitSubdividedSquareIdx(farList[s], edges, edgeCount, vertCount, gIndices);
+			}
+		}
+		if (!gIndices.empty()) {
+			gVerts.resize((size_t)vertCount);
+			for (int v = 0; v < vertCount; ++v) {
+				const float* p = verts + (size_t)v * 4;
+				DiagVert& dv = gVerts[(size_t)v];
+				dv.x = p[0]; dv.y = p[1]; dv.z = p[2];
+				dv.haze = hazeVals ? hazeVals[v] : 1.0f;
+				dv.tier = 0.0f;
+				dv.sqLevel = 0.0f;
+				dv.nx = 0.0f; dv.ny = 0.0f; dv.nz = 1.0f;
+				dv.occ = 1.0f;
+			}
+			if (needSmoothNormals) {
+				computeSmoothNormalsIndexed(gVerts, gIndices, vertCount, (float)squareSize, gSmoothNormals);
+			}
+		}
+	} else {
+		gVerts.reserve(24576);
+		gVertIds.reserve(24576);
+		if (buckets && bucketCount > 0 && bucketCount <= 256) {
+			for (int b = 0; b < bucketCount; ++b) {
+				const char* bucket = (const char*)buckets[b];
+				if (!bucket) continue;
+				const int sqN = *(const int*)(bucket + 0x04);
+				const uint16_t* const* sqList = *(const uint16_t* const* const*)(bucket + 0x14);
+				if (!sqList || sqN <= 0 || sqN > 65536) continue;
+				for (int s = 0; s < sqN; ++s) {
+					emitLevel0Square(sqList[s], edges, edgeCount, verts, hazeVals, vertCount, 0.0f, gVerts, &gVertIds);
+					l0Count++;
+				}
+			}
+		}
+		if (l0DynList && l0DynCount > 0 && l0DynCount <= 65536) {
+			for (int s = 0; s < l0DynCount; ++s) {
+				emitLevel0Square(l0DynList[s], edges, edgeCount, verts, hazeVals, vertCount, 0.0f, gVerts, &gVertIds);
+			}
+		}
+		if (midList && midCount > 0 && midCount <= 65536) {
+			for (int s = 0; s < midCount; ++s) {
+				emitSubdividedSquare(midList[s], edges, edgeCount, verts, hazeVals, vertCount, 1.0f, gVerts, &gVertIds);
+			}
+		}
+		if (farList && farCount > 0 && farCount <= 65536) {
+			for (int s = 0; s < farCount; ++s) {
+				emitSubdividedSquare(farList[s], edges, edgeCount, verts, hazeVals, vertCount, 2.0f, gVerts, &gVertIds);
+			}
+		}
+		if (needSmoothNormals) {
+			computeSmoothNormals(gVerts, gVertIds, vertCount, (float)squareSize, gSmoothNormals);
 		}
 	}
-
-	computeSmoothNormals(gVerts, gVertIds, vertCount, (float)squareSize, gSmoothNormals);
 
 	gStats.squareSize = squareSize;
 	gStats.trsVertCount = vertCount;
@@ -2966,9 +3210,9 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	gStats.level0DynSquares = l0DynCount;
 	gStats.midSquares = midCount;
 	gStats.farSquares = farCount;
-	gStats.emittedTris = (int)(gVerts.size() / 3);
+	gStats.emittedTris = useIndexed ? (int)(gIndices.size() / 3) : (int)(gVerts.size() / 3);
 
-	if (gVerts.empty()) return;
+	if (useIndexed ? gIndices.empty() : gVerts.empty()) return;
 
 	// Save OpenGL state explicitly (hardened against M05/M06/M09/L04 state leaks).
 	GLboolean prevDepthTest = glIsEnabled(GL_DEPTH_TEST);
@@ -3147,7 +3391,18 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	}
 	glfn.glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(gVboCapacityVerts * sizeof(DiagVert)), NULL, GL_STREAM_DRAW);
 	glfn.glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(needed * sizeof(DiagVert)), gVerts.data());
-	glDrawArrays(GL_TRIANGLES, 0, (GLsizei)needed);
+	if (useIndexed) {
+		glfn.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gEbo);
+		const size_t neededIdx = gIndices.size();
+		if (neededIdx > gEboCapacityIndices) {
+			gEboCapacityIndices = (std::max)(neededIdx, gEboCapacityIndices * 2 + 8192);
+		}
+		glfn.glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(gEboCapacityIndices * sizeof(uint16_t)), NULL, GL_STREAM_DRAW);
+		glfn.glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)(neededIdx * sizeof(uint16_t)), gIndices.data());
+		glDrawElements(GL_TRIANGLES, (GLsizei)neededIdx, GL_UNSIGNED_SHORT, (const void*)0);
+	} else {
+		glDrawArrays(GL_TRIANGLES, 0, (GLsizei)needed);
+	}
 
 	glPopMatrix();
 
@@ -3219,7 +3474,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	// Capture live rendered sky (stock or MarmaladeSkies) BEFORE stock terrain overdraws the viewport,
 	// and optionally sync Tribes' global world fog color (surface +0x30) so distant bases/buildings
 	// share the exact same atmospheric horizon haze as the terrain behind them!
-	gHasSkyTex = false;
+	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
@@ -3229,6 +3484,11 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 		if (eligiblePre) {
 			float curSurfHaze[3];
 			memcpy(curSurfHaze, surfPre + 0x30, sizeof(curSurfHaze));
+			for (int i = 0; i < 3; ++i) {
+				if (!isfinite(curSurfHaze[i])) curSurfHaze[i] = 0.5f;
+				else if (curSurfHaze[i] < 0.0f) curSurfHaze[i] = 0.0f;
+				else if (curSurfHaze[i] > 1.0f) curSurfHaze[i] = 1.0f;
+			}
 			// Distinguish an engine/Sky::render refresh from our own prior override (M03).
 			if (!gHasLastWrittenWorldHaze || !rgbMatchesApprox(curSurfHaze, gLastWrittenWorldHaze)) {
 				memcpy(gMapStockHaze, curSurfHaze, sizeof(gMapStockHaze));
@@ -3707,13 +3967,13 @@ struct VisualPreset {
 };
 
 static const VisualPreset kPresets[] = {
-	{ "balanced",    "Natural balanced remaster (default)",               16.0f, 0.85f, 0.95f, 0.85f, 0.90f, 0.80f, 0.38f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "punchy",      "Bold relief, deep valleys & warm mineral sheen",    16.0f, 1.25f, 1.50f, 1.40f, 1.55f, 0.85f, 0.45f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "competitive", "Clean ski clarity, subtle slope facets, no noise",  16.0f, 0.00f, 0.45f, 0.00f, 0.35f, 0.65f, 0.10f, 0.30f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "classic",     "Pure crisp 512px tiles + stock lightmap & sky fog", 16.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.78f, 0.00f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   16.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 0.85f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",16.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.72f, 0.10f, 0.35f, 0.00f, 1.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "picmip",      "Quake picmip: faded matte ground, slope shading, no grid", 16.0f, 0.00f, 0.00f, 0.00f, 0.35f, 0.72f, 0.08f, 0.42f, 0.00f, 0.00f, 4.5f, 0.52f, 0.45f, true },
+	{ "balanced",    "Natural balanced remaster (default)",               8.0f, 0.85f, 0.95f, 0.85f, 0.90f, 0.80f, 0.38f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "punchy",      "Bold relief, deep valleys & warm mineral sheen",    8.0f, 1.25f, 1.50f, 1.40f, 1.55f, 0.85f, 0.45f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "competitive", "Clean ski clarity, subtle slope facets, no noise",  8.0f, 0.00f, 0.45f, 0.00f, 0.35f, 0.65f, 0.10f, 0.30f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "classic",     "Pure crisp 512px tiles + stock lightmap & sky fog", 8.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.78f, 0.00f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   8.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 0.85f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",8.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.72f, 0.10f, 0.35f, 0.00f, 1.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "picmip",      "Quake picmip: faded matte ground, slope shading, no grid", 8.0f, 0.00f, 0.00f, 0.00f, 0.35f, 0.72f, 0.08f, 0.42f, 0.00f, 0.00f, 4.5f, 0.52f, 0.45f, true },
 };
 static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
 static int gCurrentPreset = 0;
