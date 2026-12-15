@@ -48,10 +48,9 @@
 //  TangerineTrees::Info()
 //  TangerineTrees::DumpMaterials()
 //
-// Preferences & autoexec.cs:
+// Preferences:
 //  - Starts enabled automatically (Mode 5, preset "balanced").
-//  - Loads plugins\TangerineTrees.ini first, then overlays any $pref::TangerineTrees::*
-//    variables set in config\autoexec.cs or config\ClientPrefs.cs.
+//  - Auto-loads plugins\TangerineTrees.ini on startup; run TangerineTrees::Save() to save.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -91,7 +90,6 @@ static const float* const DEFAULT_MAT_PROPS = (const float*)0x00756b08; // [fTyp
 
 typedef void(__cdecl* PrintFn)(void* console, int level, const char* format, ...);
 typedef void(__stdcall* SetVariableFn)(const char* name, const char* value);
-typedef const char*(__stdcall* GetVariableFn)(const char* name);
 typedef const char*(__cdecl* CommandFn)(void* console, int id, int argc, const char** argv);
 typedef void(__thiscall* AddCommandFn)(void* console, int id, const char* name, CommandFn fn, int priv);
 typedef void(__thiscall* TerrainRenderFn)(void* self, void* rc);
@@ -99,7 +97,6 @@ typedef void(__thiscall* SetHazeColorFn)(void* surface, const float* rgb);
 
 static const PrintFn consolePrintf = (PrintFn)0x00403a10;
 static const SetVariableFn setVariable = (SetVariableFn)0x00403310;
-static const GetVariableFn getVariable = (GetVariableFn)0x00403400;
 static const AddCommandFn addCommand = (AddCommandFn)0x00403600;
 static const SetHazeColorFn setSurfaceHazeColor = (SetHazeColorFn)SET_HAZE_COLOR;
 
@@ -140,7 +137,6 @@ static bool isSupportedTribesExe() {
 		0x81, 0xec, 0x84, 0x00, 0x00, 0x00, 0x55, 0x8b, 0xe9, 0x8b, 0x85, 0xc0
 	};
 	static const BYTE expectedDepth[4] = { 0x8b, 0x44, 0x24, 0x04 };
-	static const BYTE expectedGetVar[7] = { 0x8b, 0x4c, 0x24, 0x04, 0x80, 0x39, 0x24 };
 	HMODULE exeMod = GetModuleHandleA(NULL);
 	if ((DWORD)(uintptr_t)exeMod != 0x400000u) return false;
 
@@ -156,18 +152,15 @@ static bool isSupportedTribesExe() {
 
 	if (!isAddressInImage(base, imgSize, TERRAIN_RENDER_ORIG, sizeof(expectedTerrain))) return false;
 	if (!isAddressInImage(base, imgSize, SET_DEPTH_MODE, sizeof(expectedDepth))) return false;
-	if (!isAddressInImage(base, imgSize, (const void*)getVariable, sizeof(expectedGetVar))) return false;
 	if (!isAddressInImage(base, imgSize, ENDFRAME_SLOT, sizeof(void*))) return false;
 	if (!isAddressInImage(base, imgSize, TERRAIN_RENDER_SLOT, sizeof(void*))) return false;
 	if (!isReadableMemoryRange(TERRAIN_RENDER_ORIG, sizeof(expectedTerrain))) return false;
 	if (!isReadableMemoryRange(SET_DEPTH_MODE, sizeof(expectedDepth))) return false;
-	if (!isReadableMemoryRange((const void*)getVariable, sizeof(expectedGetVar))) return false;
 	if (!isReadableMemoryRange(ENDFRAME_SLOT, sizeof(void*))) return false;
 	if (!isReadableMemoryRange(TERRAIN_RENDER_SLOT, sizeof(void*))) return false;
 
 	if (memcmp(TERRAIN_RENDER_ORIG, expectedTerrain, sizeof(expectedTerrain)) != 0) return false;
 	if (memcmp(SET_DEPTH_MODE, expectedDepth, sizeof(expectedDepth)) != 0) return false;
-	if (memcmp((const void*)getVariable, expectedGetVar, sizeof(expectedGetVar)) != 0) return false;
 	return true;
 }
 
@@ -3825,8 +3818,7 @@ static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Preferences persistence: plugins\TangerineTrees.ini + $pref::TangerineTrees::* overrides
-// (so settings work both via TangerineTrees::Save() and via config\autoexec.cs / ClientPrefs.cs).
+// Preferences persistence: plugins\TangerineTrees.ini
 
 static std::string trimPrefText(const std::string& s) {
 	size_t a = 0;
@@ -4018,8 +4010,6 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fopen_s(&fp, path.c_str(), "w") != 0 || !fp) return false;
 	const VisualPreset& p = kPresets[gCurrentPreset];
 	fprintf(fp, "# TangerineTrees %s settings (written by TangerineTrees::Save())\n", VERSION);
-	fprintf(fp, "# You can also override any key in config\\autoexec.cs via $pref::TangerineTrees::<Key> = ...;\n");
-	fprintf(fp, "# Example: $pref::TangerineTrees::Preset = \"picmip\";\n");
 	fprintf(fp, "[Settings]\n");
 	fprintf(fp, "Enabled=%s\n", gMode > 0 ? "true" : "false");
 	fprintf(fp, "Mode=%d\n", gMode);
@@ -4047,41 +4037,16 @@ static bool savePrefsToFile(const std::string& path) {
 	return true;
 }
 
-#ifndef TANGERINE_TEST
-static bool loadPrefsFromConsoleVars() {
-	if (!*CONSOLE) return false;
-	static const char* kKeys[] = {
-		"Preset", "Enabled", "Mode",
-		"Aniso", "Detail", "Normals", "Lighting", "Occlusion",
-		"SkyBlend", "SkyAmbient", "Facets", "Edges", "PolyGrid",
-		"Picmip", "Saturation", "ShadowLift", "WorldHaze",
-		"Haze", "Alpha", "Grid", "SunDir"
-	};
-	std::map<std::string, std::string> vars;
-	for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
-		std::string fullName = std::string("$pref::TangerineTrees::") + kKeys[i];
-		const char* val = getVariable(fullName.c_str());
-		if (val && val[0]) vars[kKeys[i]] = val;
-	}
-	return applyPrefEntries(vars);
-}
-#endif
-
 static void loadAllPrefs(bool announce) {
 	resetToDefaults();
 	const std::string path = getPrefsPath();
 	bool fromIni = loadPrefsFromFile(path);
-	bool fromVars = false;
-#ifndef TANGERINE_TEST
-	fromVars = loadPrefsFromConsoleVars();
-#endif
 	syncStatusVars();
 	if (announce) {
-		const char* src = (fromIni && fromVars) ? "ini + $pref::TangerineTrees::*" :
-			(fromVars ? "$pref::TangerineTrees::*" : (fromIni ? "TangerineTrees.ini" : "defaults"));
 		char buf[160];
-		snprintf(buf, sizeof(buf), "mode=%s, preset=%s (from %s)",
-			modeName(gMode), kPresets[gCurrentPreset].name, src);
+		snprintf(buf, sizeof(buf), "mode=%s, preset=%s (%s)",
+			modeName(gMode), kPresets[gCurrentPreset].name,
+			fromIni ? "TangerineTrees.ini" : "defaults");
 		print("TangerineTrees: loaded prefs: %s", buf);
 	}
 }
@@ -4252,7 +4217,7 @@ static void setup() {
 
 	setVariable("TangerineTrees::Loaded", "True");
 	if (*CONSOLE)
-		consolePrintf(*CONSOLE, 6, "TangerineTrees %s loaded (Mode %s, preset %s; Save()/autoexec $pref::TangerineTrees::*)",
+		consolePrintf(*CONSOLE, 6, "TangerineTrees %s loaded (Mode %s, preset %s)",
 			VERSION, modeName(gMode), kPresets[gCurrentPreset].name);
 }
 

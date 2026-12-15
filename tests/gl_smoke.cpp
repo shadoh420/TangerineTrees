@@ -137,7 +137,7 @@ static void testLogic() {
 			"all 7 built-in presets sync distant fog with live sky, preset 6=hyper grid, preset 7=picmip faded");
 	}
 
-	// Verify auto-enable default (Mode 5, balanced) and ini + $pref::TangerineTrees::* persistence
+	// Verify auto-enable default (Mode 5, balanced) and TangerineTrees.ini persistence
 	{
 		check(gMode == 5 && gCurrentPreset == 0, "default startup is Mode 5 (Remaster), preset balanced");
 
@@ -154,14 +154,14 @@ static void testLogic() {
 			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
 			"ini round-trip restores preset and fine-tune override");
 
-		// Simulate $pref::TangerineTrees::* from autoexec.cs overriding .ini cleanly
-		std::map<std::string, std::string> autoexecVars;
-		autoexecVars["Preset"] = "hyper";
-		autoexecVars["Enabled"] = "false";
-		check(applyPrefEntries(autoexecVars), "applyPrefEntries applies autoexec $pref overrides");
+		// Verify switching preset in .ini clears stale knobs cleanly
+		std::map<std::string, std::string> nextEntries;
+		nextEntries["Preset"] = "hyper";
+		nextEntries["Enabled"] = "false";
+		check(applyPrefEntries(nextEntries), "applyPrefEntries applies preset+enabled");
 		check(gMode == 0 && gCurrentPreset == 5 && fabsf(gPolyGridStrength - 1.0f) < 1e-3f &&
 			fabsf(gPicmip) < 1e-3f,
-			"autoexec preset+enabled overrides .ini without leaking stale picmip");
+			"switching preset in .ini does not leak stale picmip");
 
 		DeleteFileA(iniPath.c_str());
 		resetToDefaults();

@@ -93,7 +93,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::NextPreset();` | Cycle through the 7 visual presets (ideal for a keybind) |
 | `TangerineTrees::ListPresets();` | Print all 7 built-in presets and mark the active one |
 | `TangerineTrees::Save();` / `SavePrefs();` | Save active mode, preset, and custom tweaks to `plugins\TangerineTrees.ini` |
-| `TangerineTrees::Load();` / `LoadPrefs();` | Reload `plugins\TangerineTrees.ini` + `$pref::TangerineTrees::*` overrides live |
+| `TangerineTrees::Load();` / `LoadPrefs();` | Reload `plugins\TangerineTrees.ini` live |
 | `TangerineTrees::ResetPrefs();` | Reset runtime settings to built-in defaults (`Mode 5`, `balanced`) |
 | `TangerineTrees::SetDetail(0..2);` | World-space close-range micro-detail strength (default `0.85`) |
 | `TangerineTrees::SetNormals(0..2);` | Tangent normal-map & micro-relief strength (default `0.95`) |
@@ -114,32 +114,18 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
-## Saving preferences & `config\autoexec.cs`
+## Saving settings (`plugins\TangerineTrees.ini`)
 
-Both ways work together (on startup, defaults load first, then `plugins\TangerineTrees.ini`, then any `$pref::TangerineTrees::*` console variables from `config\ClientPrefs.cs` / `config\autoexec.cs` override on top):
+Tune your preset or knobs in-game and run `TangerineTrees::Save();` to save them to `plugins\TangerineTrees.ini` (auto-loaded on startup). You can also edit `plugins\TangerineTrees.ini` directly and apply changes live with `TangerineTrees::Load();`:
 
-1. **In-game save:** Tune your preset/knobs and run `TangerineTrees::Save();` — writes `plugins\TangerineTrees.ini` immediately (survives Alt+F4).
-2. **`config\autoexec.cs`:** Pin preferences using standard Tribes `$pref::` variables:
-   ```cs
-   $pref::TangerineTrees::Enabled = true;
-   $pref::TangerineTrees::Preset = "picmip";
-   // Optional per-knob overrides:
-   // $pref::TangerineTrees::Mode = 5;
-   // $pref::TangerineTrees::Aniso = 16;
-   // $pref::TangerineTrees::Detail = 0.85;
-   // $pref::TangerineTrees::Normals = 0.95;
-   // $pref::TangerineTrees::Lighting = 0.85;
-   // $pref::TangerineTrees::Occlusion = 0.90;
-   // $pref::TangerineTrees::SkyBlend = 0.80;
-   // $pref::TangerineTrees::SkyAmbient = 0.38;
-   // $pref::TangerineTrees::Facets = 0.35;
-   // $pref::TangerineTrees::PolyGrid = 1.0;
-   // $pref::TangerineTrees::Picmip = 4.5;
-   // $pref::TangerineTrees::Saturation = 0.52;
-   // $pref::TangerineTrees::ShadowLift = 0.45;
-   // $pref::TangerineTrees::WorldHaze = true;
-   ```
-   After editing `autoexec.cs` in-game, apply live with `exec("autoexec"); TangerineTrees::Load();`.
+```ini
+[Settings]
+Enabled=true
+Mode=5
+Preset=picmip
+```
+
+Only custom overrides that differ from the chosen preset are written to the file.
 
 ## Mode 1 color legend (Physical Material `fType`)
 
