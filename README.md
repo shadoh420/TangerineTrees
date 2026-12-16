@@ -4,7 +4,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 ## Install
 
-1. Download `TangerineTrees-v0.6.2.zip` from [Releases](https://github.com/shadoh420/TangerineTrees/releases) (or download `TangerineTrees.dll` alone to upgrade an existing install).
+1. Download `TangerineTrees-v0.6.3.zip` from [Releases](https://github.com/shadoh420/TangerineTrees/releases) (or download `TangerineTrees.dll` alone to upgrade an existing install).
 2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\` and `detail\`) into your Tribes `plugins\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
@@ -14,7 +14,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.6.2`)
+## Current status (`v0.6.3`)
 
 All core terrain remaster stages (Steps 1–5) are implemented and live-verified on **DangerousCrossing** (`lush.dml`, `1280×720`, `AMD Radeon RX 7800 XT`):
 
@@ -41,6 +41,7 @@ All core terrain remaster stages (Steps 1–5) are implemented and live-verified
   - Captures a fast GPU-only `256×128` (~125 Hz) mipmapped snapshot of the live rendered sky (stock or any `MarmaladeSkies` shader) right before stock terrain draws, with zero coupling to `MarmaladeSkies.dll`.
   - Evaluates a two-layer per-pixel sky-blended fog against Tribes' live `[hazeDistance, visibleDistance]`: map-scaled Layer 1 horizon-anchored valley mist (`SetAtmoFog`) plus a smooth C1 Hermite 2D-horizontal Layer 2 far dissolve (`SetSkyBlend`) sampling the exact screen-space sky (`screenUv.y`) behind each ridge with dark-sky luminance adaptation and no bright gray fog floor.
   - Adds per-vertex macro concavity/ridge terrain occlusion, chroma-limited sky-hemisphere shadow fill, and pitch- & FOV-aware below-horizon world/structure fog sync (`GFXSurface::setHazeColor`, `0x004207c0`, `32×16` async PBO at ~40 Hz) so distant bases, bridges, and mountains unify under both `MarmaladeSkies` and stock skies.
+  - Draws a soft haze bank at the map's own visible distance (`SetMist`) that far hills emerge from, and recolours building/bridge fog per pixel to match what is behind it (`InteriorShape::RenderImage::render` hook). Terrain is never clearer than the map's own haze, nothing past `visibleDistance` is drawn or hinted at, and culling and scoping are untouched.
 - **Step 6 — Polish, Zero-Stall Streaming, C1 Seam Feathering & Audit Hardening:**
   - Linear-light sRGB mipmaps + linear-energy world detail + zero-mean tangent-plane micro-relief + roughness-gated warm mineral specular + C1 cross-cell natural-terrain seam feathering eliminate close-range brightness rings, grass hue shifts, and cell-edge discontinuities across all 6 palettes and presets.
   - Background Win32 WIC decode + linear-mip worker thread, dense used-only `GL_TEXTURE_2D_ARRAY` slicing (42 slices instead of 184 on DangerousCrossing), incremental 4-slice/frame GPU streaming, bounded `256 MB` LRU CPU RAM cache, reserved high GL texture IDs (`0x54540001+`), and double-buffered async PBO sky haze readback eliminate first-frame terrain stalls, Alt-Tab freezes, and GPU pipeline flushes.
@@ -88,7 +89,6 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::NextMode();` | Cycle through modes `0..5` |
 | `TangerineTrees::SetAlpha(0..1);` | Diagnostic overlay opacity (default `0.55`; Mode 5 is always opaque) |
 | `TangerineTrees::SetGrid(0\|1);` | Toggle anti-aliased 8 m physical square grid in diagnostic modes (default `1`) |
-| `TangerineTrees::SetHaze(0\|1);` | Toggle distance haze (default `1`) |
 | `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 albedo array (default `8x`; normals/detail capped at `4x`) |
 | `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`) and enable Mode 5 |
 | `TangerineTrees::NextPreset();` | Cycle through the 7 visual presets (ideal for a keybind) |
@@ -106,6 +106,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetOcclusion(0..2);` | Macro terrain concavity/ridge occlusion strength (default `0.90`) |
 | `TangerineTrees::SetSkyAmbient(0..1);` | Restrained sky-hemisphere shadow fill strength (default `0.38`) |
 | `TangerineTrees::SetWorldHaze(0\|1);` | Sync Tribes' global world/building fog color with live sky haze (default `1`) |
+| `TangerineTrees::SetMist(0\|1);` | Haze bank at the map's own visible distance, so far hills emerge from haze instead of open sky. Shows no terrain past that distance (default `1`) |
 | `TangerineTrees::SetFacets(0..2);` | Flat per-triangle polygon face shading contrast without blurring textures (default `0.0`, `0.35` in `hyper`) |
 | `TangerineTrees::SetEdges(0..2);` | Optional inner triangle-fold diagonal crease lines (`0` = off by default) |
 | `TangerineTrees::SetPolyGrid(0..2);` | Analytic world-space `8 m` competitive square grid borders over full remastered terrain (`0` = off, `1.0` in `hyper`) |

@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.6.2 — Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
+// Features (v0.6.3 — Horizon Haze Bank + Structure Fog + Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -25,7 +25,6 @@
 //  TangerineTrees::Mode(0..5) / NextMode()
 //  TangerineTrees::SetAlpha(0..1)
 //  TangerineTrees::SetGrid(0|1)
-//  TangerineTrees::SetHaze(0|1)
 //  TangerineTrees::SetAniso(1..16)
 //  TangerineTrees::SetDetail(0..2)
 //  TangerineTrees::SetNormals(0..2)
@@ -37,6 +36,7 @@
 //  TangerineTrees::SetOcclusion(0..2)
 //  TangerineTrees::SetSkyAmbient(0..1)
 //  TangerineTrees::SetWorldHaze(0|1)
+//  TangerineTrees::SetMist(0|1)
 //  TangerineTrees::SetFacets(0..2)
 //  TangerineTrees::SetEdges(0..2)
 //  TangerineTrees::SetPolyGrid(0..2)
@@ -76,7 +76,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.6.2";
+static const char* VERSION = "0.6.3";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -86,6 +86,13 @@ static void** const ENDFRAME_SLOT = (void**)0x00660c64;           // SimGame::en
 static void** const TERRAIN_RENDER_SLOT = (void**)0x00667940;     // SimTerrain::RenderImage::render vtable slot
 static void* const TERRAIN_RENDER_ORIG = (void*)0x00534ef0;       // SimTerrain::RenderImage::render
 static void* const SET_DEPTH_MODE = (void*)0x00423390;            // OpenGL GFXSurface vtable +0x144
+#ifndef TANGERINE_TEST
+static void** const INTERIOR_RENDER_SLOT = (void**)0x0065aa34;    // InteriorShape::RenderImage::render vtable slot
+static void* const INTERIOR_RENDER_ORIG = (void*)0x0049d610;      // InteriorShape::RenderImage::render
+static const char* const GFX_HAS_VERTEX_ARRAYS = (const char*)0x00701318; // engine detected GL >= 1.1
+static const char* const GFX_USE_VERTEX_ARRAYS = (const char*)0x006c712c; // engine vertex-array switch
+static const int* const GFX_MIN_ARRAY_INDICES = (const int*)0x006c7130; // smaller batches use one blended glBegin pass per layer
+#endif
 static void* const SET_HAZE_COLOR = (void*)0x004207c0;            // GFXSurface::setHazeColor(const float rgb[3])
 static void** const TERRAIN_RENDER_STATE_PTR = (void**)0x00753d1c; // TerrainRenderState*
 static const float* const DEFAULT_MAT_PROPS = (const float*)0x00756b08; // [fType*2]=friction, [fType*2+1]=elasticity
@@ -166,6 +173,22 @@ static bool isSupportedTribesExe() {
 	return true;
 }
 
+#ifndef TANGERINE_TEST
+// Structure-fog hook targets, checked separately so a mismatch disables only this feature, not the plugin.
+// The slot's current value is deliberately not compared: another plugin may already be chained there.
+static bool isInteriorHookSupported() {
+	static const BYTE expected[12] = {
+		0x81, 0xec, 0x90, 0x00, 0x00, 0x00, 0x53, 0x55, 0x56, 0x8b, 0xe9, 0x57
+	};
+	return isReadableMemoryRange(INTERIOR_RENDER_ORIG, sizeof(expected)) &&
+		isReadableMemoryRange(INTERIOR_RENDER_SLOT, sizeof(void*)) &&
+		isReadableMemoryRange(GFX_HAS_VERTEX_ARRAYS, 1) &&
+		isReadableMemoryRange(GFX_USE_VERTEX_ARRAYS, 1) &&
+		isReadableMemoryRange(GFX_MIN_ARRAY_INDICES, sizeof(int)) &&
+		memcmp(INTERIOR_RENDER_ORIG, expected, sizeof(expected)) == 0;
+}
+#endif
+
 static void print(const char* fmt, const char* a = "", const char* b = "") {
 #ifdef TANGERINE_TEST
 	fprintf(stderr, fmt, a, b);
@@ -193,6 +216,7 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_TEXTURE4                         0x84C4
 #define GL_TEXTURE5                         0x84C5
 #define GL_TEXTURE6                         0x84C6
+#define GL_TEXTURE7                         0x84C7
 #define GL_ACTIVE_TEXTURE                   0x84E0
 #define GL_CLAMP_TO_EDGE                    0x812F
 #define GL_ARRAY_BUFFER                     0x8892
@@ -1326,7 +1350,6 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform float uSquareSize;\n"
 "uniform float uAlpha;\n"
 "uniform int uShowGrid;\n"
-"uniform int uUseHaze;\n"
 "uniform vec3 uHazeColor;\n"
 "uniform float uDetailStrength;\n"
 "uniform float uNormalStrength;\n"
@@ -1347,6 +1370,9 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform float uPicmip;\n"
 "uniform float uSaturation;\n"
 "uniform float uShadowLift;\n"
+"uniform int uMist;\n"                 // 1 = haze bank behind the terrain (drawMist)
+"uniform vec2 uMistFade;\n"            // heights above the camera, at uVisDist, where the bank starts and finishes thinning
+"uniform sampler2D uSceneTex;\n"       // what is behind the terrain: sky + haze bank (unit 7), or just the sky (unit 6)
 "in vec3 vLocalPos;\n"
 "in float vHaze;\n"
 "in float vTier;\n"
@@ -1754,7 +1780,7 @@ static const char* TERRAIN_FRAG_SRC =
 "        //   live [hazeDist, visibleDist] with map-scaled Layer 1 valley mist, horizon-anchored\n"
 "        //   scatter (never pulling bright overhead nebula clouds down onto mid-range hills), and\n"
 "        //   a back-loaded far dissolve curve so tall mountains emerge cohesively instead of bottom-up.\n"
-"        if (uUseHaze != 0) {\n"
+"        {\n"
 "            float fragDist = length(vViewPos);\n"
 "            float horizDist = length(vViewDirLocal.xy);\n"
 "            float relHeight = -vViewDirLocal.z;\n"
@@ -1782,6 +1808,18 @@ static const char* TERRAIN_FRAG_SRC =
 "            // visibleDistance clip sphere instead of creating a steep pop-in cliff like u^3).\n"
 "            float tH = uLinear * uLinear * (3.0 - 2.0 * uLinear);\n"
 "            float farFog = tH * (1.5 - 0.5 * tH);\n"
+"            // Layer 1: Ground-hugging atmospheric perspective & valley mist (thicker in valleys,\n"
+"            // lighter on elevated crests so ridges rise cleanly out of the mist).\n"
+"            float layer1 = 0.0;\n"
+"            if (uAtmoFog > 0.001) {\n"
+"                float distAtmo = smoothstep(atmoStart, max(atmoEnd, atmoStart + 1.0), horizDist);\n"
+"                float rayEl = clamp(relHeight / max(fragDist, 1.0), -1.0, 1.0);\n"
+"                float heightMod = mix(1.40, 0.50, smoothstep(-0.15, 0.14, rayEl));\n"
+"                layer1 = clamp(distAtmo * heightMod * 0.20 * clamp(uAtmoFog, 0.0, 2.0), 0.0, 0.45);\n"
+"            }\n"
+"            // Both layers together are never clearer than the engine's own haze for this map\n"
+"            // (vHaze: 1 = clear, 0 = fogged): (1 - layer1) * (1 - farFog) <= vHaze.\n"
+"            farFog = max(farFog, 1.0 - clamp(vHaze, 0.0, 1.0) / (1.0 - layer1));\n"
 "            vec3 atmoFogCol = uHazeColor;\n"
 "            vec3 farFogCol = uHazeColor;\n"
 "            if (uHasSkyTex != 0 && uSkyBlend > 0.001) {\n"
@@ -1807,7 +1845,10 @@ static const char* TERRAIN_FRAG_SRC =
 "                float horizBandY = clamp(horizonUvY + 0.04, 0.04, 0.90);\n"
 "                vec2 skyBroadUv = vec2(screenUv.x, mix(horizBandY, safeY, 0.35));\n"
 "\n"
-"                vec3 skyBroad = textureLod(uSkyTex, skyBroadUv, 3.8).rgb;\n"
+"                // Wide horizontal blur: one tap per column leaves vertical streaks in open haze.\n"
+"                vec3 skyBroad = vec3(0.0);\n"
+"                for (int i = -2; i <= 2; ++i)\n"
+"                    skyBroad += textureLod(uSkyTex, skyBroadUv + vec2(float(i) * 0.06, 0.0), 4.0).rgb * (3.0 - abs(float(i))) / 9.0;\n"
 "                float broadLum = dot(skyBroad, vec3(0.299, 0.587, 0.114));\n"
 "                // Keep Layer 1 atmospheric mist grounded and softly desaturated so mid-range fog\n"
 "                // never glows brighter/more neon than the terrain beneath a vibrant nebula sky.\n"
@@ -1823,28 +1864,27 @@ static const char* TERRAIN_FRAG_SRC =
 "                atmoFogCol = mix(stockAdapted, skyAtmo, skyB);\n"
 "\n"
 "                // Layer 2 per-pixel sky dissolve feathers in across the outer horizon rim\n"
-"                // (farFog 0.45..0.98) so mountains emerge solidly from grounded mist and dissolve\n"
-"                // seamlessly into the exact sky behind each ridge at the clip edge.\n"
-"                float dissolveT = smoothstep(0.45, 0.98, farFog);\n"
+"                // (farFog 0.80..0.99, the same onset as structures) so a hill keeps its outline from\n"
+"                // base to peak, never turning see-through under a tower that is still solid, and dissolves\n"
+"                // seamlessly into exactly what is behind each ridge at the clip edge: the haze bank, which\n"
+"                // is this same colour without the dissolve, or the sky above it.\n"
+"                float dissolveT = (uMist != 0) ? 0.0 : smoothstep(0.80, 0.99, farFog);\n"
 "                float exactLod = mix(3.2, 1.7, dissolveT);\n"
-"                vec3 skyExact = textureLod(uSkyTex, skyExactUv, exactLod).rgb;\n"
+"                vec3 skyExact = textureLod(uSceneTex, skyExactUv, exactLod).rgb;\n"
 "                float farSkyWeight = 1.0 - pow(1.0 - skyB, 1.0 + 3.0 * dissolveT);\n"
 "                vec3 farTargetCol = mix(atmoFogCol, skyExact, dissolveT);\n"
 "                farFogCol = mix(stockAdapted, farTargetCol, farSkyWeight);\n"
 "            }\n"
-"            // Layer 1: Ground-hugging atmospheric perspective & valley mist (thicker in valleys,\n"
-"            // lighter on elevated crests so ridges rise cleanly out of the mist).\n"
-"            if (uAtmoFog > 0.001) {\n"
-"                float distAtmo = smoothstep(atmoStart, max(atmoEnd, atmoStart + 1.0), horizDist);\n"
-"                float rayEl = clamp(relHeight / max(fragDist, 1.0), -1.0, 1.0);\n"
-"                float heightMod = mix(1.40, 0.50, smoothstep(-0.15, 0.14, rayEl));\n"
-"                float layer1 = clamp(distAtmo * heightMod * 0.20 * clamp(uAtmoFog, 0.0, 2.0), 0.0, 0.45);\n"
-"                col = mix(col, atmoFogCol, layer1);\n"
-"            }\n"
+"            col = mix(col, atmoFogCol, layer1);\n"
 "            // Layer 2: Far distance sky-dissolve fog (exact Beer-Lambert transmittance with Layer 1).\n"
-"            col = mix(col, farFogCol, farFog);\n"
+"            col = (uMist != 0) ? farFogCol : mix(col, farFogCol, farFog);\n"
 "        }\n"
-"        fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n"
+"        float mistA = 1.0;\n"
+"        if (uMist != 0) {\n"
+"            mistA -= smoothstep(uMistFade.x, uMistFade.y, -vViewDirLocal.z * uVisDist / max(length(vViewDirLocal.xy), 1e-3));\n"
+"            col += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;\n" // dither: no bands
+"        }\n"
+"        fragColor = vec4(clamp(col, 0.0, 1.0), mistA);\n"
 "        return;\n"
 "    }\n"
 "\n"
@@ -1892,10 +1932,7 @@ static const char* TERRAIN_FRAG_SRC =
 "        col = mix(col, vec3(0.06, 0.06, 0.08), line * gridFade * 0.75);\n"
 "    }\n"
 "\n"
-"    if (uUseHaze != 0) {\n"
-"        float vis = clamp(vHaze, 0.0, 1.0);\n"
-"        col = mix(uHazeColor, col, vis);\n"
-"    }\n"
+"    col = mix(uHazeColor, col, clamp(vHaze, 0.0, 1.0));\n"
 "\n"
 "    fragColor = vec4(col, clamp(uAlpha, 0.0, 1.0));\n"
 "}\n";
@@ -1907,7 +1944,6 @@ static int gMode = 5;          // 0=Stock, 1=PhysMat, 2=Elasticity, 3=LODTier, 4
 static int gLastActiveMode = 5;
 static float gAlpha = 0.55f;
 static bool gShowGrid = true;
-static bool gUseHaze = true;
 static float gAniso = 8.0f;
 static bool gAnisoDirty = false;
 static float gDetailStrength = 0.85f;
@@ -1926,6 +1962,7 @@ static float gPicmip = 0.0f;
 static float gSaturation = 1.0f;
 static float gShadowLift = 0.0f;
 static bool gWorldHazeSync = true;
+static bool gMist = true; // haze bank at the map's visibleDistance for terrain to emerge from (shows no terrain shape)
 static float gSkyHorizAvg[3] = { 0.5f, 0.5f, 0.5f };
 static bool gHasSkyAvg = false;
 static unsigned int gSkyAvgFrame = 0;
@@ -1958,6 +1995,57 @@ static const GLuint TEX_ID_LIGHT   = 0x54540004u;
 static const GLuint TEX_ID_NORMALS = 0x54540005u;
 static const GLuint TEX_ID_DETAIL  = 0x54540006u;
 static const GLuint TEX_ID_SKY     = 0x54540007u;
+static const GLuint TEX_ID_SCENE   = 0x54540008u;
+
+// Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
+// per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
+// the flat world haze colour to the sky directly behind each pixel.
+static const char* STRUCT_VERT_SRC =
+"#version 330 compatibility\n"
+"uniform float uHazeDist;\n"
+"uniform float uVisDist;\n"
+"out vec2 vBaseUv;\n"
+"out vec2 vLightUv;\n"
+"out float vVis;\n"
+"void main() {\n"
+"    gl_Position = ftransform();\n" // depth-identical to fixed-function passes
+"    vBaseUv = gl_MultiTexCoord0.xy;\n"
+"    vLightUv = gl_MultiTexCoord1.xy;\n"
+"    float d = length((gl_ModelViewMatrix * vec4(gl_Vertex.xyz, 1.0)).xyz);\n"
+"    float u = clamp((uVisDist - d) / (uVisDist - uHazeDist), 0.0, 1.0);\n"
+"    vVis = u * u;\n"
+"}\n";
+
+static const char* STRUCT_FRAG_SRC =
+"#version 330 compatibility\n"
+"uniform sampler2D uBase;\n"   // unit 0
+"uniform sampler2D uLight;\n"  // unit 1
+"uniform sampler2D uSkyTex;\n" // unit 6
+"uniform vec3 uHazeColor;\n"
+"uniform float uSkyWeight;\n"
+"uniform vec2 uViewportOrigin;\n"
+"uniform vec2 uViewportSize;\n"
+"in vec2 vBaseUv;\n"
+"in vec2 vLightUv;\n"
+"in float vVis;\n"
+"out vec4 fragColor;\n"
+"void main() {\n"
+"    vec4 col = texture(uBase, vBaseUv) * texture(uLight, vLightUv);\n"
+"    float vis = clamp(vVis, 0.0, 1.0);\n"
+"    // Starts at 80% fog (200 m of 300) so mid-range silhouettes keep their v0.6.2 contrast.\n"
+"    float w = smoothstep(0.80, 0.99, 1.0 - vis) * uSkyWeight;\n"
+"    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
+"    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
+"    fragColor = vec4(mix(mix(uHazeColor, sky, w), col.rgb, vis), col.a);\n"
+"}\n";
+
+static GLuint gStructProg = 0;
+static GLint gLocStructHazeDist = -1;
+static GLint gLocStructVisDist = -1;
+static GLint gLocStructHazeColor = -1;
+static GLint gLocStructSkyWeight = -1;
+static GLint gLocStructVpOrigin = -1;
+static GLint gLocStructVpSize = -1;
 
 static HGLRC gLastContext = NULL;
 static bool gGlReady = false;
@@ -1982,7 +2070,6 @@ static GLint gLocTileSliceCount = -1;
 static GLint gLocSquareSize = -1;
 static GLint gLocAlpha = -1;
 static GLint gLocShowGrid = -1;
-static GLint gLocUseHaze = -1;
 static GLint gLocHazeColor = -1;
 static GLint gLocDetailStrength = -1;
 static GLint gLocNormalStrength = -1;
@@ -2009,6 +2096,9 @@ static GLint gLocPolyGridStrength = -1;
 static GLint gLocPicmip = -1;
 static GLint gLocSaturation = -1;
 static GLint gLocShadowLift = -1;
+static GLint gLocMist = -1;
+static GLint gLocMistFade = -1;
+static GLint gLocSceneTex = -1;
 
 static GLuint gMatMapTex = 0;
 static GLuint gPhysLutTex = 0;
@@ -2030,6 +2120,13 @@ static int gNormalOverrideCount = 0;
 static GLuint gVao = 0;
 static GLuint gVbo = 0;
 static GLuint gEbo = 0;
+static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
+static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
+static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
+static float gMistFade[2] = { 0.0f, 0.0f }; // world heights, one pair per map
+static uint64_t gMistEpoch = 0;       // gCacheEpoch gMistFade was computed for (0 = none)
+enum { BackdropPending, BackdropDone, BackdropUsed };
+static int gBackdrop = BackdropPending; // Pending at frame start, Done before the first building or terrain, Used after terrain
 static size_t gVboCapacityVerts = 0;
 static size_t gEboCapacityIndices = 0;
 
@@ -2138,6 +2235,7 @@ static GLuint buildProgram(const char* vsrc, const char* fsrc) {
 
 static void resetGLHandlesForNewContext() {
 	gTerrainProg = 0;
+	gStructProg = 0;
 	gVbo = 0;
 	gEbo = 0;
 	gVao = 0;
@@ -2151,6 +2249,9 @@ static void resetGLHandlesForNewContext() {
 	gDetailArrayTex = 0;
 	gSkyTex = 0;
 	gSkyFbo = 0;
+	gSceneFbo = 0;
+	gSceneValid = false;
+	gMistDist = 0.0f;
 	gSkyPbo[0] = gSkyPbo[1] = 0;
 	gSkyPboPrimed[0] = gSkyPboPrimed[1] = false;
 	gSkyPboIdx = 0;
@@ -2179,6 +2280,7 @@ static void resetGLHandlesForNewContext() {
 static void releaseGLResources() {
 	if (gGlReady) {
 		if (gTerrainProg) glfn.glDeleteProgram(gTerrainProg);
+		if (gStructProg) glfn.glDeleteProgram(gStructProg);
 		if (gVbo) glfn.glDeleteBuffers(1, &gVbo);
 		if (gEbo) glfn.glDeleteBuffers(1, &gEbo);
 		if (gVao) glfn.glDeleteVertexArrays(1, &gVao);
@@ -2190,6 +2292,10 @@ static void releaseGLResources() {
 		if (gDetailArrayTex) glDeleteTextures(1, &gDetailArrayTex);
 		if (gSkyTex) glDeleteTextures(1, &gSkyTex);
 		if (gSkyFbo && glfn.hasFboBlit) glfn.glDeleteFramebuffers(1, &gSkyFbo);
+		if (gSceneFbo) {
+			glfn.glDeleteFramebuffers(1, &gSceneFbo);
+			glDeleteTextures(1, &TEX_ID_SCENE);
+		}
 		if (glfn.hasPbo && (gSkyPbo[0] || gSkyPbo[1])) glfn.glDeleteBuffers(2, gSkyPbo);
 	}
 	resetGLHandlesForNewContext();
@@ -2304,7 +2410,6 @@ static bool ensureGLReady() {
 	gLocSquareSize = glfn.glGetUniformLocation(gTerrainProg, "uSquareSize");
 	gLocAlpha = glfn.glGetUniformLocation(gTerrainProg, "uAlpha");
 	gLocShowGrid = glfn.glGetUniformLocation(gTerrainProg, "uShowGrid");
-	gLocUseHaze = glfn.glGetUniformLocation(gTerrainProg, "uUseHaze");
 	gLocHazeColor = glfn.glGetUniformLocation(gTerrainProg, "uHazeColor");
 	gLocDetailStrength = glfn.glGetUniformLocation(gTerrainProg, "uDetailStrength");
 	gLocNormalStrength = glfn.glGetUniformLocation(gTerrainProg, "uNormalStrength");
@@ -2325,6 +2430,27 @@ static bool ensureGLReady() {
 	gLocPicmip = glfn.glGetUniformLocation(gTerrainProg, "uPicmip");
 	gLocSaturation = glfn.glGetUniformLocation(gTerrainProg, "uSaturation");
 	gLocShadowLift = glfn.glGetUniformLocation(gTerrainProg, "uShadowLift");
+	gLocMist = glfn.glGetUniformLocation(gTerrainProg, "uMist");
+	gLocMistFade = glfn.glGetUniformLocation(gTerrainProg, "uMistFade");
+	gLocSceneTex = glfn.glGetUniformLocation(gTerrainProg, "uSceneTex");
+
+	// Optional: if this fails to build, structures simply keep the stock fog path.
+	gStructProg = buildProgram(STRUCT_VERT_SRC, STRUCT_FRAG_SRC);
+	if (gStructProg) {
+		gLocStructHazeDist = glfn.glGetUniformLocation(gStructProg, "uHazeDist");
+		gLocStructVisDist = glfn.glGetUniformLocation(gStructProg, "uVisDist");
+		gLocStructHazeColor = glfn.glGetUniformLocation(gStructProg, "uHazeColor");
+		gLocStructSkyWeight = glfn.glGetUniformLocation(gStructProg, "uSkyWeight");
+		gLocStructVpOrigin = glfn.glGetUniformLocation(gStructProg, "uViewportOrigin");
+		gLocStructVpSize = glfn.glGetUniformLocation(gStructProg, "uViewportSize");
+		GLint prevProg = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+		glfn.glUseProgram(gStructProg);
+		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uBase"), 0);
+		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uLight"), 1);
+		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uSkyTex"), 6);
+		glfn.glUseProgram((GLuint)prevProg);
+	}
 
 	gMatMapTex = TEX_ID_MATMAP;
 	gPhysLutTex = TEX_ID_PHYSLUT;
@@ -2474,6 +2600,27 @@ static float computeBelowHorizonSkyUvY(const char* cam, float fallbackCamFwdZ) {
 	return sampleUvY;
 }
 
+// Downsamples the viewport into a snapshot texture and leaves it bound on the active unit.
+static void blitViewportTo(GLuint fbo, GLuint tex, const GLint vp[4]) {
+	GLint prevReadFbo = 0, prevDrawFbo = 0;
+	GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+
+	if (prevScissor) glDisable(GL_SCISSOR_TEST);
+	// Read from the active draw framebuffer (where sky was just rendered), then restore both (M07).
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevDrawFbo);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+	glfn.glBlitFramebuffer(vp[0], vp[1], vp[0] + vp[2], vp[1] + vp[3],
+		0, 0, kSkyTexW, kSkyTexH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
+	if (prevScissor) glEnable(GL_SCISSOR_TEST);
+
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glfn.glGenerateMipmap(GL_TEXTURE_2D);
+}
+
 static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 	if (!glfn.hasFboBlit || !gSkyFbo || !gSkyTex) {
 		gHasSkyTex = false;
@@ -2500,26 +2647,14 @@ static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 	gLastSkyVp[0] = vp[2];
 	gLastSkyVp[1] = vp[3];
 
-	GLint prevReadFbo = 0, prevDrawFbo = 0, prevActive = GL_TEXTURE0, prevTex6 = 0;
-	GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
-	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
-	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+	GLint prevActive = GL_TEXTURE0, prevTex6 = 0;
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
 	glfn.glActiveTexture(GL_TEXTURE6);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
 
-	if (prevScissor) glDisable(GL_SCISSOR_TEST);
-	// Read from the active draw framebuffer (where sky was just rendered), then restore both (M07).
-	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevDrawFbo);
-	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gSkyFbo);
-	glfn.glBlitFramebuffer(vp[0], vp[1], vp[0] + vp[2], vp[1] + vp[3],
-		0, 0, kSkyTexW, kSkyTexH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
-	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
-	if (prevScissor) glEnable(GL_SCISSOR_TEST);
-
-	glBindTexture(GL_TEXTURE_2D, gSkyTex);
-	glfn.glGenerateMipmap(GL_TEXTURE_2D);
+	blitViewportTo(gSkyFbo, gSkyTex, vp);
+	// With the haze bank on, that is what stands behind distant objects: read last frame's sky + bank instead.
+	if (gMist && gMistDist > 0.0f && gSceneFbo) glBindTexture(GL_TEXTURE_2D, TEX_ID_SCENE);
 
 	// Read back the 32x16 mip (level 3 = 2048 bytes) via double-buffered async PBO at ~40 Hz (25 ms)
 	// to sync Tribes' global world fog color (buildings/bases/towers) with the live horizon sky.
@@ -3252,6 +3387,137 @@ static void writeMaterialsDump() {
 	if (fp) fclose(fp);
 }
 
+// ---------------------------------------------------------------------------------------
+// Haze bank (SetMist): plain haze at the map's visibleDistance, drawn between sky and terrain. Far terrain
+// dissolves into exactly this, so hills emerge from haze instead of fading in over open sky. It is the same
+// height in every direction (one pair of heights per map), so it never shows terrain shape.
+
+static bool ensureSceneTarget() {
+	if (gSceneFbo) return true;
+	if (!glfn.hasFboBlit) return false;
+	GLint prevDrawFbo = 0, prevActive = GL_TEXTURE0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+	glfn.glActiveTexture(GL_TEXTURE6);
+	GLint prevTex6 = 0;
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_SCENE);
+	{
+		ScopedGlUploadState glGuard;
+		glfn.glActiveTexture(GL_TEXTURE6);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSkyTexW, kSkyTexH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	}
+	glfn.glActiveTexture(GL_TEXTURE6);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glfn.glGenFramebuffers(1, &gSceneFbo);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gSceneFbo);
+	glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_SCENE, 0);
+	const bool ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex6);
+	glfn.glActiveTexture((GLenum)prevActive);
+	if (!ok) {
+		glfn.glDeleteFramebuffers(1, &gSceneFbo);
+		gSceneFbo = 0;
+	}
+	return ok;
+}
+
+// Terrain pass: remember what the next drawMist needs. visDist 0 = nothing to draw.
+static void prepareMist(const void* block, float terrainZ, float visDist) {
+	gMistDist = visDist;
+	if (visDist <= 0.0f || gMistEpoch == gCacheEpoch) return;
+	// The engine expands every grid size to 257x257 heights here (createFileFromGridFile).
+	std::vector<float> h((const float*)((const char*)block + 0x18), (const float*)((const char*)block + 0x18) + 257 * 257);
+	for (float& v : h) if (!isfinite(v)) v = 0.0f;
+	// Solid up to the map's median ground height, gone a little above its highest hill.
+	std::nth_element(h.begin(), h.begin() + h.size() / 2, h.end());
+	gMistFade[0] = h[h.size() / 2] + terrainZ;
+	gMistFade[1] = *std::max_element(h.begin() + h.size() / 2, h.end()) + terrainZ + 0.1f * visDist;
+	gMistEpoch = gCacheEpoch;
+}
+
+// Runs before the frame's first building or terrain, with the world view matrix on GL_MODELVIEW. The sky writes
+// real depth, a sphere at about 0.93 x visibleDistance, and some objects inside a base are already drawn, so the
+// bank is a sphere just in front of the sky with an ordinary depth test. gTerrainProg still holds the last
+// terrain pass's uniforms.
+static void drawMist() {
+	if (!gMist || gMistDist <= 0.0f || !ensureSceneTarget()) return;
+
+	GLint prevProgram = 0, prevVao = 0, prevSampler = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+	glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | GL_TEXTURE_BIT | GL_CURRENT_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LEQUAL);
+	glDepthMask(GL_FALSE);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_STENCIL_TEST);
+	glEnable(GL_BLEND);
+	if (glfn.hasSeparateBlendEq) glfn.glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+	if (glfn.hasSeparateBlend)
+		glfn.glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+	else
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_COLOR_LOGIC_OP);
+	glDisable(GL_POLYGON_STIPPLE);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+	glfn.glActiveTexture(GL_TEXTURE6);
+	if (glfn.hasSamplers) {
+		glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler);
+		if (prevSampler) glfn.glBindSampler(6, 0);
+	}
+	glBindTexture(GL_TEXTURE_2D, gSkyTex);
+	glfn.glUseProgram(gTerrainProg);
+	glfn.glBindVertexArray(0);
+
+	float m[16];
+	glGetFloatv(GL_MODELVIEW_MATRIX, m); // rigid, so the camera's world position is -R^T * t
+	const float camX = -(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]);
+	const float camY = -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]);
+	const float camZ = -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]);
+	const float r = 0.85f * gMistDist;
+	const float from = -1.5707963f, to = atan2f(gMistFade[1] - camZ, gMistDist); // straight down to fully faded
+
+	glfn.glUniform1i(gLocMist, 1);
+	glfn.glUniform2f(gLocMistFade, gMistFade[0] - camZ, gMistFade[1] - camZ);
+	glfn.glUniform1i(gLocSceneTex, 6);
+	for (int j = 0; j < 12; ++j) {
+		glBegin(GL_QUAD_STRIP);
+		for (int i = 0; i <= 48; ++i)
+			for (int k = j; k <= j + 1; ++k) {
+				const float a = 6.2831853f * (float)(i % 48) / 48.0f, e = from + (to - from) * (float)k / 12.0f;
+				glVertex3f(camX + cosf(a) * cosf(e) * r, camY + sinf(a) * cosf(e) * r, camZ + sinf(e) * r);
+			}
+		glEnd();
+	}
+	glfn.glUniform1i(gLocMist, 0);
+
+	GLint vp[4] = { 0, 0, 0, 0 };
+	glGetIntegerv(GL_VIEWPORT, vp);
+	blitViewportTo(gSceneFbo, TEX_ID_SCENE, vp);
+	gSceneValid = true;
+
+	glfn.glUseProgram((GLuint)prevProgram);
+	glfn.glBindVertexArray((GLuint)prevVao);
+	if (prevSampler) glfn.glBindSampler(6, (GLuint)prevSampler);
+	glPopAttrib();
+}
+
+// Samples the sky and draws the haze bank over it. Must run before the frame's first building or terrain.
+static void drawBackdrop(const char* camera) {
+	float camFwdZ = *(const float*)(camera + 0x74 + 5 * sizeof(float));
+	if (!isfinite(camFwdZ)) camFwdZ = 0.0f;
+	captureSkySnapshot((std::max)(-1.0f, (std::min)(1.0f, camFwdZ)), camera);
+	if (gSkyBlend > 0.001f && gHasSkyTex) drawMist();
+}
+
 static void renderTerrainPass(void* renderImage, char* surface) {
 	if (!ensureGLReady()) return;
 
@@ -3262,7 +3528,8 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	const int squareSize = *(const int*)(trs + 0x58b4);
 	const TerrainEdge* edges = *(const TerrainEdge* const*)(trs + 0x4020);
 	const float* verts = *(const float* const*)(trs + 0x4044);
-	const float* hazeVals = *(const float* const*)(trs + 0x4058);
+	// +0x58c0 = orthographic camera: the engine skips the haze pass, so the array is stale there.
+	const float* hazeVals = trs[0x58c0] ? nullptr : *(const float* const*)(trs + 0x4058);
 	const int vertCount = *(const int*)(trs + 0x5940);
 	const int edgeCount = *(const int*)(trs + 0x5944);
 
@@ -3551,7 +3818,6 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocSquareSize >= 0) glfn.glUniform1f(gLocSquareSize, (float)squareSize);
 	if (gLocAlpha >= 0) glfn.glUniform1f(gLocAlpha, gAlpha);
 	if (gLocShowGrid >= 0) glfn.glUniform1i(gLocShowGrid, gShowGrid ? 1 : 0);
-	if (gLocUseHaze >= 0) glfn.glUniform1i(gLocUseHaze, gUseHaze ? 1 : 0);
 	if (gLocHazeColor >= 0) glfn.glUniform3f(gLocHazeColor, hazeRgb[0], hazeRgb[1], hazeRgb[2]);
 	if (gLocDetailStrength >= 0) glfn.glUniform1f(gLocDetailStrength, gDetailStrength);
 	if (gLocNormalStrength >= 0) glfn.glUniform1f(gLocNormalStrength, gNormalStrength);
@@ -3590,6 +3856,16 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocSaturation >= 0) glfn.glUniform1f(gLocSaturation, gSaturation);
 	if (gLocShadowLift >= 0) glfn.glUniform1f(gLocShadowLift, gShadowLift);
 
+	// Far terrain dissolves into what is behind it: the haze bank snapshot when there is one, else the sky.
+	GLint prevTex7 = 0, prevSampler7 = 0;
+	if (gSceneValid) {
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex7);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_SCENE);
+		if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler7); if (prevSampler7) glfn.glBindSampler(7, 0); }
+	}
+	glfn.glUniform1i(gLocSceneTex, gSceneValid ? 7 : 6);
+
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
 	const size_t needed = gVerts.size();
@@ -3610,6 +3886,13 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	} else {
 		glDrawArrays(GL_TRIANGLES, 0, (GLsizei)needed);
 	}
+
+	if (gSceneValid) {
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex7);
+		if (prevSampler7) glfn.glBindSampler(7, (GLuint)prevSampler7);
+	}
+	prepareMist(block, tm[11], (gMode == 5 && gHasSkyTex) ? trsVisDist : 0.0f);
 
 	glPopMatrix();
 
@@ -3669,6 +3952,101 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 }
 
 // ---------------------------------------------------------------------------------------
+// Structure fog: binds gStructProg around one stock interior draw. Only the program and unit 6 are held
+// across that draw. The engine caches its active unit, so each half restores the unit it found.
+struct StructFogState { GLint program, tex6, sampler6; };
+
+static bool beginStructureFog(const char* surface, StructFogState& st) {
+	if (!gGlReady || !gStructProg || !gSkyTex || !gSkyBlitValid || wglGetCurrentContext() != gLastContext) return false;
+	const float hazeDist = *(const float*)(surface + 0x28);
+	const float visDist = *(const float*)(surface + 0x2c);
+	const float* haze = (const float*)(surface + 0x30);
+	if (!isfinite(hazeDist) || !isfinite(visDist) || hazeDist < 0.0f || visDist > 100000.0f ||
+		visDist < hazeDist + 1.0f || !isfinite(haze[0]) || !isfinite(haze[1]) || !isfinite(haze[2])) return false;
+	// The terrain pass takes the snapshot; with no terrain drawn for 250 ms it is stale, so use stock fog.
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	if (gSkySnapFreq.QuadPart <= 0 ||
+		(now.QuadPart - gLastSkyBlitTick.QuadPart) * 4 > gSkySnapFreq.QuadPart) return false;
+	GLint vp[4] = { 0, 0, 0, 0 };
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] != gLastSkyVp[0] || vp[3] != gLastSkyVp[1]) return false;
+
+	GLint active = GL_TEXTURE0;
+	st.program = st.tex6 = st.sampler6 = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &st.program);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(GL_TEXTURE6);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &st.tex6);
+	glBindTexture(GL_TEXTURE_2D, gSceneValid ? TEX_ID_SCENE : gSkyTex);
+	if (glfn.hasSamplers) {
+		glGetIntegerv(GL_SAMPLER_BINDING, &st.sampler6);
+		if (st.sampler6) glfn.glBindSampler(6, 0);
+	}
+	glfn.glActiveTexture((GLenum)active);
+
+	const float k = 1.0f - (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
+	glfn.glUseProgram(gStructProg);
+	glfn.glUniform1f(gLocStructHazeDist, hazeDist);
+	glfn.glUniform1f(gLocStructVisDist, visDist);
+	glfn.glUniform3f(gLocStructHazeColor, haze[0], haze[1], haze[2]);
+	glfn.glUniform1f(gLocStructSkyWeight, 1.0f - k * k * k * k); // same blend as the terrain's far layer
+	glfn.glUniform2f(gLocStructVpOrigin, (float)vp[0], (float)vp[1]);
+	glfn.glUniform2f(gLocStructVpSize, (float)vp[2], (float)vp[3]);
+	return true;
+}
+
+static void endStructureFog(const StructFogState& st) {
+	GLint active = GL_TEXTURE0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(GL_TEXTURE6);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)st.tex6);
+	if (st.sampler6) glfn.glBindSampler(6, (GLuint)st.sampler6);
+	glfn.glActiveTexture((GLenum)active);
+	glfn.glUseProgram((GLuint)st.program);
+}
+
+#ifndef TANGERINE_TEST
+// InteriorShape::RenderImage::render vtable hook: recolours fog only. Scoping, culling, geometry and the
+// stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
+static void* gOrigInteriorRender = NULL;
+
+static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
+	StructFogState st;
+	bool active = false;
+	// With the camera inside a building the engine draws that building before the terrain, so the sky has to be
+	// sampled and the haze bank drawn here: at the terrain it would be painted over the walls.
+	if (self && rc && gBackdrop == BackdropPending && gMode == 5 && gHasTileArray && gSkyBlend > 0.001f) {
+		const char* surface = *(const char* const*)rc;
+		const char* camera = *((const char* const*)rc + 1);
+		if (surface && camera && *(const int*)(camera + 0x04) == 0 &&
+			(*(void* const* const*)surface)[0x144 / 4] == SET_DEPTH_MODE && ensureGLReady()) {
+			gSceneValid = false;
+			drawBackdrop(camera);
+			gBackdrop = BackdropDone;
+		}
+	}
+	// gHasLastWrittenWorldHaze: the Mode 5 world haze sync (SetWorldHaze) is live right now.
+	if (self && rc && gMode == 5 && gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp &&
+		// The multitexture path must serve every batch: the glBegin path blends one layer per pass instead.
+		*GFX_HAS_VERTEX_ARRAYS && *GFX_USE_VERTEX_ARRAYS && *GFX_MIN_ARRAY_INDICES <= 0) {
+		const char* surface = *(const char* const*)rc;
+		const char* camera = *((const char* const*)rc + 1);
+		active = surface && camera && *(const int*)(camera + 0x04) == 0 &&
+			(*(void* const* const*)surface)[0x144 / 4] == SET_DEPTH_MODE &&
+			*(const int*)(surface + 0x170) >= 3 && // base + lightmap + haze fit in one pass
+			beginStructureFog(surface, st);
+	}
+	if (!active) {
+		((TerrainRenderFn)gOrigInteriorRender)(self, rc);
+		return;
+	}
+	((TerrainRenderFn)gOrigInteriorRender)(self, rc);
+	endStructureFog(st);
+}
+#endif
+
+// ---------------------------------------------------------------------------------------
 // SimTerrain::RenderImage::render vtable hook.
 
 static void* gOrigTerrainRender = NULL;
@@ -3683,6 +4061,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	// share the exact same atmospheric horizon haze as the terrain behind them!
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
+	if (gBackdrop != BackdropDone) gSceneValid = false;
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
@@ -3706,11 +4085,8 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 			if (wantSkySync && ensureGLReady()) {
 				memcpy(gFrameStockHaze, gHasMapStockHaze ? gMapStockHaze : curSurfHaze, sizeof(gFrameStockHaze));
 				gHasFrameStockHaze = true;
-				float camFwdZ = *(const float*)(camPre + 0x74 + 5 * sizeof(float));
-				if (!isfinite(camFwdZ)) camFwdZ = 0.0f;
-				else if (camFwdZ < -1.0f) camFwdZ = -1.0f;
-				else if (camFwdZ > 1.0f) camFwdZ = 1.0f;
-				captureSkySnapshot(camFwdZ, camPre);
+				if (gBackdrop != BackdropDone) drawBackdrop(camPre);
+				gBackdrop = BackdropUsed;
 #ifndef TANGERINE_TEST
 				if (gWorldHazeSync && gHasSkyAvg && gSkyBlend > 0.001f) {
 					const float b = (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
@@ -3892,14 +4268,6 @@ static const char* __cdecl cmdSetGrid(void*, int, int argc, const char** argv) {
 	return "True";
 }
 
-static const char* __cdecl cmdSetHaze(void*, int, int argc, const char** argv) {
-	int v = 0;
-	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
-	gUseHaze = v != 0;
-	print("TangerineTrees: terrain haze = %s", gUseHaze ? "on" : "off");
-	return "True";
-}
-
 static const char* __cdecl cmdSetAniso(void*, int, int argc, const char** argv) {
 	float a = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], a)) return "False";
@@ -4028,6 +4396,14 @@ static const char* __cdecl cmdSetWorldHaze(void*, int, int argc, const char** ar
 	gWorldHazeSync = v != 0;
 	gHasSkyAvg = false;
 	print("TangerineTrees: world/building haze sync = %s", gWorldHazeSync ? "on" : "off");
+	return "True";
+}
+
+static const char* __cdecl cmdSetMist(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gMist = v != 0;
+	print("TangerineTrees: horizon haze bank = %s", gMist ? "on" : "off");
 	return "True";
 }
 
@@ -4356,8 +4732,8 @@ static void resetToDefaults() {
 	gMode = 5;
 	gLastActiveMode = 5;
 	gAlpha = 0.55f;
+	gMist = true;
 	gShowGrid = true;
-	gUseHaze = true;
 	gSkyClamp = false;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
@@ -4450,7 +4826,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("shadowlift", gShadowLift, 0.0f, 1.0f);
 	tryFloat("alpha", gAlpha, 0.0f, 1.0f);
 	if (tryBool("worldhaze", gWorldHazeSync)) gHasSkyAvg = false;
-	tryBool("haze", gUseHaze);
+	tryBool("mist", gMist);
 	tryBool("grid", gShowGrid);
 
 	auto itSun = kv.find("sundir");
@@ -4535,8 +4911,8 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gSaturation - p.saturation) > 1e-3f) fprintf(fp, "Saturation=%.2f\n", gSaturation);
 	if (fabsf(gShadowLift - p.shadowLift) > 1e-3f) fprintf(fp, "ShadowLift=%.2f\n", gShadowLift);
 	if (gWorldHazeSync != p.worldHaze) fprintf(fp, "WorldHaze=%s\n", gWorldHazeSync ? "true" : "false");
-	if (!gUseHaze) fprintf(fp, "Haze=false\n");
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
+	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
@@ -4604,9 +4980,9 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
 	char line[280];
 	snprintf(line, sizeof(line),
-		"  Mode: %s | preset=%s [%d/%d] | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f fog=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
+		"  Mode: %s | preset=%s [%d/%d] | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f fog=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
 		modeName(gMode), kPresets[gCurrentPreset].name, gCurrentPreset + 1, kPresetCount,
-		gUseHaze ? "on" : "off", gAniso,
+		gAniso,
 		gDetailStrength, gNormalStrength, gLightingStrength,
 		gSkyBlend, gAtmoFog, gOcclusionStrength, gSkyAmbient,
 		gFacetStrength, gPolyGridStrength,
@@ -4643,7 +5019,6 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::NextMode", cmdNextMode, 0);
 	addCommand(console, 0, "TangerineTrees::SetAlpha", cmdSetAlpha, 0);
 	addCommand(console, 0, "TangerineTrees::SetGrid", cmdSetGrid, 0);
-	addCommand(console, 0, "TangerineTrees::SetHaze", cmdSetHaze, 0);
 	addCommand(console, 0, "TangerineTrees::SetAniso", cmdSetAniso, 0);
 	addCommand(console, 0, "TangerineTrees::SetDetail", cmdSetDetail, 0);
 	addCommand(console, 0, "TangerineTrees::SetNormals", cmdSetNormals, 0);
@@ -4655,6 +5030,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetOcclusion", cmdSetOcclusion, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyAmbient", cmdSetSkyAmbient, 0);
 	addCommand(console, 0, "TangerineTrees::SetWorldHaze", cmdSetWorldHaze, 0);
+	addCommand(console, 0, "TangerineTrees::SetMist", cmdSetMist, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
@@ -4723,6 +5099,9 @@ static void setup() {
 	}
 	if (result == HookProtectionError)
 		print("TangerineTrees: could not restore terrain vtable page protection.");
+	if (!isInteriorHookSupported() ||
+		installHook(INTERIOR_RENDER_SLOT, (void*)hookInteriorRender, gOrigInteriorRender) == HookFailed)
+		print("TangerineTrees: structure sky fog unavailable; structures keep the flat haze colour.");
 
 	setVariable("TangerineTrees::Loaded", "True");
 	if (*CONSOLE)
@@ -4747,6 +5126,7 @@ static void __stdcall onFrame() {
 	// Reap completed background decode workers even when disabled or outside a mission (H01).
 	pollAsyncDecodeJob();
 	tickBench();
+	gBackdrop = BackdropPending;
 }
 
 __declspec(naked) static void frameHook() {

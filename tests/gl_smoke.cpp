@@ -348,6 +348,7 @@ static void testOpenGL() {
 		glfn.glUniform1i(gLocNormalArray, 4);
 		glfn.glUniform1i(gLocDetailArray, 5);
 		glfn.glUniform1i(gLocSkyTex, 6);
+		glfn.glUniform1i(gLocSceneTex, 6);
 		glfn.glUniform1i(gLocMode, mode);
 		glfn.glUniform1i(gLocHasTileArray, gHasTileArray ? 1 : 0);
 		glfn.glUniform1i(gLocHasNormalArray, gHasNormalArray ? 1 : 0);
@@ -357,7 +358,6 @@ static void testOpenGL() {
 		glfn.glUniform1f(gLocSquareSize, 8.0f);
 		glfn.glUniform1f(gLocAlpha, 1.0f);
 		glfn.glUniform1i(gLocShowGrid, 1);
-		glfn.glUniform1i(gLocUseHaze, 1);
 		glfn.glUniform3f(gLocHazeColor, 0.5f, 0.5f, 0.5f);
 		glfn.glUniform1f(gLocDetailStrength, 0.0f);
 		glfn.glUniform1f(gLocNormalStrength, 0.0f);
@@ -502,7 +502,6 @@ static void testOpenGL() {
 				glBindTexture(GL_TEXTURE_2D, gSkyTex);
 				glfn.glUseProgram(gTerrainProg);
 				glfn.glUniform1i(gLocHasSkyTex, 1);
-				glfn.glUniform1i(gLocUseHaze, 1);
 				glfn.glUniform3f(gLocHazeColor, 0.72f, 0.78f, 0.84f); // Bright daytime stock haze
 				glfn.glUniform1f(gLocSkyBlend, 0.85f);
 				glfn.glUniform1f(gLocAtmoFog, 1.00f);
@@ -557,6 +556,26 @@ static void testOpenGL() {
 				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, farPx);
 				check(farPx[offL] < 18 && farPx[offL + 1] < 18 && farPx[offL + 2] < 32,
 					"Per-pixel radial fog reaches 100% sky dissolve before Tribes' uVisDist clip boundary");
+
+				// Map haze is a floor: same quad, now nearer than uHazeDist so our own curve adds no fog.
+				// Engine haze 1 (clear) must leave terrain visible; engine haze 0 must fog it completely.
+				glfn.glUniform1f(gLocHazeDist, 900.0f);
+				glfn.glUniform1f(gLocVisDist, 2000.0f);
+				glfn.glUniform1f(gLocAtmoFog, 0.0f);
+				glDrawArrays(GL_TRIANGLES, 0, 6);
+				glFinish();
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, farPx);
+				const int clearSum = farPx[offL] + farPx[offL + 1] + farPx[offL + 2];
+				for (int i = 0; i < 6; ++i) radialQuad[i].haze = 0.0f;
+				glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(radialQuad), radialQuad, GL_STREAM_DRAW);
+				glDrawArrays(GL_TRIANGLES, 0, 6);
+				glFinish();
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, farPx);
+				printf("  Map haze floor: clear sum=%d, fogged=(%u,%u,%u)\n",
+					clearSum, farPx[offL], farPx[offL + 1], farPx[offL + 2]);
+				check(clearSum > 100 && farPx[offL] < 18 && farPx[offL + 1] < 18 && farPx[offL + 2] < 32,
+					"Terrain is never clearer than the engine's own map haze");
+				glfn.glUniform1f(gLocAtmoFog, 1.0f);
 				glPopMatrix();
 				glMatrixMode(GL_MODELVIEW);
 				glfn.glUniform1f(gLocHazeDist, 0.0f);
@@ -722,6 +741,204 @@ static void testOpenGL() {
 		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 		check((GLuint)postRead == gSkyFbo && postDraw == 0 && glGetError() == GL_NO_ERROR,
 			"captureSkySnapshot preserves separate READ and DRAW FBO bindings (M07)");
+	}
+
+	// Structure fog: near pixels match the engine's fixed-function base * lightmap draw, fully fogged
+	// pixels match the sky behind them, GL state is restored, and bad inputs fall back to stock.
+	if (gHasSkyTex) {
+		glfn.glUseProgram(0);
+		glfn.glBindVertexArray(0);
+		glfn.glBindBuffer(GL_ARRAY_BUFFER, 0);
+		glDisable(GL_BLEND);
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_CULL_FACE);
+		glDisable(GL_SCISSOR_TEST);
+		glMatrixMode(GL_MODELVIEW);
+		glLoadIdentity();
+
+		// Split sky, snapshotted exactly as the terrain hook does
+		glClearColor(0.10f, 0.05f, 0.30f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(64, 0, 64, 128);
+		glClearColor(0.10f, 0.60f, 0.50f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDisable(GL_SCISSOR_TEST);
+		gSkyBlitValid = false;
+		captureSkySnapshot();
+		unsigned char skyPx[128 * 128 * 4] = {}, px[128 * 128 * 4] = {}, ref[128 * 128 * 4] = {};
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, skyPx);
+
+		GLuint tex[3] = {};
+		glGenTextures(3, tex);
+		const unsigned char texel[3][4] = { { 200, 100, 60, 255 }, { 128, 192, 255, 255 }, { 1, 2, 3, 255 } };
+		const GLenum units[3] = { GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE6 };
+		for (int i = 0; i < 3; ++i) {
+			glfn.glActiveTexture(units[i]);
+			glBindTexture(GL_TEXTURE_2D, tex[i]);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel[i]);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		}
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+
+		// 16-byte vertices with a junk 4th float, like the engine's. Every corner is >= 50 from the eye.
+		const float verts[4][4] = { { 0, 0, -50, 9 }, { 64, 0, -50, 9 }, { 64, 64, -50, 9 }, { 0, 64, -50, 9 } };
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glVertexPointer(3, GL_FLOAT, 16, verts);
+		glDrawArrays(GL_QUADS, 0, 4);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, ref);
+
+		char surf[0x40] = {};
+		float* fog = (float*)(surf + 0x28); // [hazeDist, visibleDist, r, g, b]
+		fog[2] = 1.0f; fog[3] = 0.0f; fog[4] = 0.0f;
+		auto maxDiff = [&](const unsigned char* want) {
+			int worst = 0;
+			for (int y = 8; y < 120; ++y)
+				for (int x = 8; x < 120; ++x) {
+					if (x >= 60 && x < 68) continue; // snapshot filtering across the sky split
+					for (int c = 0; c < 3; ++c)
+						worst = (std::max)(worst, abs((int)px[(y * 128 + x) * 4 + c] - (int)want[(y * 128 + x) * 4 + c]));
+				}
+			return worst;
+		};
+		StructFogState st;
+		auto draw = [&](float hazeDist, float visDist) {
+			fog[0] = hazeDist; fog[1] = visDist;
+			QueryPerformanceCounter(&gLastSkyBlitTick); // keep the split-sky snapshot "fresh" on slow machines
+			const bool ok = beginStructureFog(surf, st);
+			if (ok) { glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			return ok;
+		};
+		check(draw(1000.0f, 2000.0f) && maxDiff(ref) <= 1, "Structure fog: unfogged pixels match fixed-function draw");
+		check(draw(0.0f, 10.0f) && maxDiff(skyPx) <= 2, "Structure fog: 100% fogged pixels match the sky behind them");
+
+		GLint prog = -1, active = -1, tex6 = -1;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+		glfn.glActiveTexture(GL_TEXTURE6);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex6);
+		check(prog == 0 && active == GL_TEXTURE1 && (GLuint)tex6 == tex[2] && glGetError() == GL_NO_ERROR,
+			"Structure fog: program, active unit and unit 6 binding restored, GL_NO_ERROR");
+
+		gLastSkyBlitTick.QuadPart -= gSkySnapFreq.QuadPart;
+		check(!beginStructureFog(surf, st), "Structure fog: stale sky snapshot falls back to stock");
+		fog[1] = fog[0];
+		QueryPerformanceCounter(&gLastSkyBlitTick);
+		check(!beginStructureFog(surf, st), "Structure fog: invalid haze range falls back to stock");
+
+		glDisableClientState(GL_VERTEX_ARRAY);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glDisable(GL_TEXTURE_2D);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glDisable(GL_TEXTURE_2D);
+		glDeleteTextures(3, tex);
+	}
+
+	// Haze bank: camera 10 m up looking along +X, with a 300 m ridge 450 m away, past a 300 m visibleDistance.
+	// The bank must cover the horizon over the sky's depth and must not show the ridge.
+	{
+		std::vector<char> blk(0x40848, 0);
+		float* h = (float*)(blk.data() + 0x18);
+		for (int y = 0; y < 257; ++y)
+			for (int x = 56; x < 59; ++x) h[y * 257 + x] = 300.0f; // camera is at square 0 of the middle tile
+		const float camLocal = 256 * 8.0f;
+		const float axes[16] = { 0, 0, -1, 0,  -1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 0, 1 }; // +X ahead, +Z up
+
+		unsigned char p[128 * 128 * 4];
+		auto hazy = [&](int col, int row) { // 0.5625 = tan(half fov); sky is (8,8,31)
+			const int o = (row * 128 + col) * 4;
+			return abs(p[o] - 8) + abs(p[o + 1] - 8) + abs(p[o + 2] - 31) > 60;
+		};
+		glViewport(0, 0, 128, 128);
+		glMatrixMode(GL_PROJECTION);
+		glPushMatrix();
+		glLoadIdentity();
+		glFrustum(-0.5625, 0.5625, -0.5625, 0.5625, 1.0, 300.0); // far plane at visibleDistance
+		glMatrixMode(GL_MODELVIEW);
+		glPushMatrix();
+		glLoadMatrixf(axes);
+		glTranslatef(-camLocal, -camLocal, -10.0f);
+
+		GLint vao = 0, buf = 0;
+		glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+		glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buf);
+		glEnable(GL_DEPTH_TEST);
+		glDepthFunc(GL_LEQUAL);
+		glDepthMask(GL_TRUE);
+		glDisable(GL_BLEND);
+		glDisable(GL_CULL_FACE);
+		bool restored = false;
+		auto draw = [&](float clearDepth) {
+			glClearColor(8 / 255.0f, 8 / 255.0f, 31 / 255.0f, 1.0f);
+			glClearDepth(clearDepth);
+			glDepthMask(GL_TRUE);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_SCISSOR_TEST); // something inside the base, drawn before the bank
+			glScissor(20, 20, 10, 10);
+			glClearDepth(0.5);
+			glClear(GL_DEPTH_BUFFER_BIT);
+			glDisable(GL_SCISSOR_TEST);
+			glDepthMask(GL_FALSE);
+			gSkyBlitValid = false;
+			captureSkySnapshot(0.0f);
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glBindTexture(GL_TEXTURE_2D, gSkyTex);
+			glfn.glUseProgram(gTerrainProg);
+			glfn.glUniform1i(gLocMode, 5);
+			glfn.glUniform1i(gLocHasSkyTex, 1);
+			glfn.glUniform3f(gLocHazeColor, 0.72f, 0.78f, 0.84f);
+			glfn.glUniform1f(gLocSkyBlend, 0.05f); // keep the haze colour distinct from the dark sky
+			glfn.glUniform1f(gLocSquareSize, 8.0f);
+			glfn.glUniform1f(gLocHazeDist, 75.0f);
+			glfn.glUniform1f(gLocVisDist, 300.0f);
+			gMistEpoch = 0;
+			prepareMist(blk.data(), 0.0f, 300.0f);
+			gSceneValid = false;
+			glfn.glBindVertexArray((GLuint)vao);
+			glfn.glUseProgram(0);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			drawMist();
+			GLint prog = -1, unit = 0, boundVao = -1;
+			glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+			glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+			glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &boundVao);
+			restored = prog == 0 && unit == GL_TEXTURE1 && boundVao == vao && glIsEnabled(GL_DEPTH_TEST);
+			glFinish();
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, p);
+		};
+		const float skyDepth = (1.0f - 1.0f / 280.0f) / (1.0f - 1.0f / 300.0f); // the real sky is ~0.93 x 300 m away
+		draw(skyDepth);
+		check(hazy(4, 4) && hazy(64, 4) && hazy(64, 58) && hazy(124, 58), "Haze bank: covers the sky below the horizon");
+		check(!hazy(25, 25), "Haze bank: never covers something nearer, like an object inside a base");
+		float depth = 0.0f;
+		glReadPixels(64, 58, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+		check(fabsf(depth - skyDepth) < 1e-5f, "Haze bank: depth untouched");
+		const std::vector<unsigned char> ahead(p, p + sizeof(p));
+		for (int y = 0; y < 257; ++y)
+			for (int x = 56; x < 59; ++x) std::swap(h[y * 257 + x], h[y * 257 + x + 140]); // now behind the camera
+		draw(skyDepth);
+		check(memcmp(ahead.data(), p, sizeof(p)) == 0, "Haze bank: gives away no hill past visibleDistance");
+		check(gSceneValid, "Haze bank: scene snapshot taken");
+		check(restored, "Haze bank: GL state restored");
+		gMistDist = 0.0f;
+		check(glGetError() == GL_NO_ERROR, "Haze bank: GL_NO_ERROR");
+
+		glClearDepth(1.0);
+		glDepthMask(GL_TRUE);
+		glfn.glUseProgram(0);
+		glfn.glBindVertexArray((GLuint)vao);
+		glfn.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)buf);
+		glPopMatrix();
+		glMatrixMode(GL_PROJECTION);
+		glPopMatrix();
+		glMatrixMode(GL_MODELVIEW);
 	}
 
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
