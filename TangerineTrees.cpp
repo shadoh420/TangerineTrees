@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.6.3 — Horizon Haze Bank + Structure Fog + Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
+// Features (v0.6.4 — Horizon Haze Bank + Structure Fog + Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -76,7 +76,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.6.3";
+static const char* VERSION = "0.6.4";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -1370,6 +1370,7 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform float uPicmip;\n"
 "uniform float uSaturation;\n"
 "uniform float uShadowLift;\n"
+"uniform float uStockSky;\n"           // 1 = the sky below the horizon is the map's flat haze colour (stock skies)
 "uniform int uMist;\n"                 // 1 = haze bank behind the terrain (drawMist)
 "uniform vec2 uMistFade;\n"            // heights above the camera, at uVisDist, where the bank starts and finishes thinning
 "uniform sampler2D uSceneTex;\n"       // what is behind the terrain: sky + haze bank (unit 7), or just the sky (unit 6)
@@ -1872,8 +1873,9 @@ static const char* TERRAIN_FRAG_SRC =
 "                float exactLod = mix(3.2, 1.7, dissolveT);\n"
 "                vec3 skyExact = textureLod(uSceneTex, skyExactUv, exactLod).rgb;\n"
 "                float farSkyWeight = 1.0 - pow(1.0 - skyB, 1.0 + 3.0 * dissolveT);\n"
-"                vec3 farTargetCol = mix(atmoFogCol, skyExact, dissolveT);\n"
-"                farFogCol = mix(stockAdapted, farTargetCol, farSkyWeight);\n"
+"                // Stock skies end in a flat band of the map's haze colour. Use that, not the clouds above it.\n"
+"                vec3 farTargetCol = mix(mix(atmoFogCol, uHazeColor, uStockSky), skyExact, dissolveT);\n"
+"                farFogCol = mix(mix(stockAdapted, uHazeColor, uStockSky), farTargetCol, farSkyWeight);\n"
 "            }\n"
 "            col = mix(col, atmoFogCol, layer1);\n"
 "            // Layer 2: Far distance sky-dissolve fog (exact Beer-Lambert transmittance with Layer 1).\n"
@@ -1965,6 +1967,7 @@ static bool gWorldHazeSync = true;
 static bool gMist = true; // haze bank at the map's visibleDistance for terrain to emerge from (shows no terrain shape)
 static float gSkyHorizAvg[3] = { 0.5f, 0.5f, 0.5f };
 static bool gHasSkyAvg = false;
+static float gStockSky = 0.0f; // eases to 1 while the sky below the horizon is the map's flat haze colour
 static unsigned int gSkyAvgFrame = 0;
 static LARGE_INTEGER gSkySnapFreq = {};
 static LARGE_INTEGER gLastSkyBlitTick = {};
@@ -2071,6 +2074,7 @@ static GLint gLocSquareSize = -1;
 static GLint gLocAlpha = -1;
 static GLint gLocShowGrid = -1;
 static GLint gLocHazeColor = -1;
+static GLint gLocStockSky = -1;
 static GLint gLocDetailStrength = -1;
 static GLint gLocNormalStrength = -1;
 static GLint gLocLightingStrength = -1;
@@ -2411,6 +2415,7 @@ static bool ensureGLReady() {
 	gLocAlpha = glfn.glGetUniformLocation(gTerrainProg, "uAlpha");
 	gLocShowGrid = glfn.glGetUniformLocation(gTerrainProg, "uShowGrid");
 	gLocHazeColor = glfn.glGetUniformLocation(gTerrainProg, "uHazeColor");
+	gLocStockSky = glfn.glGetUniformLocation(gTerrainProg, "uStockSky");
 	gLocDetailStrength = glfn.glGetUniformLocation(gTerrainProg, "uDetailStrength");
 	gLocNormalStrength = glfn.glGetUniformLocation(gTerrainProg, "uNormalStrength");
 	gLocLightingStrength = glfn.glGetUniformLocation(gTerrainProg, "uLightingStrength");
@@ -2495,7 +2500,7 @@ static bool ensureGLReady() {
 			glfn.glGenBuffers(2, gSkyPbo);
 			for (int i = 0; i < 2; ++i) {
 				glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[i]);
-				glfn.glBufferData(GL_PIXEL_PACK_BUFFER, kSkyPboW * kSkyPboH * 4, NULL, GL_STREAM_READ);
+				glfn.glBufferData(GL_PIXEL_PACK_BUFFER, 2 * kSkyPboW * kSkyPboH * 4, NULL, GL_STREAM_READ);
 				gSkyPboPrimed[i] = false;
 			}
 			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
@@ -2653,15 +2658,13 @@ static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
 
 	blitViewportTo(gSkyFbo, gSkyTex, vp);
-	// With the haze bank on, that is what stands behind distant objects: read last frame's sky + bank instead.
-	if (gMist && gMistDist > 0.0f && gSceneFbo) glBindTexture(GL_TEXTURE_2D, TEX_ID_SCENE);
 
 	// Read back the 32x16 mip (level 3 = 2048 bytes) via double-buffered async PBO at ~40 Hz (25 ms)
 	// to sync Tribes' global world fog color (buildings/bases/towers) with the live horizon sky.
 	const double sincePboMs = (gSkyPboTimerInit && gSkySnapFreq.QuadPart > 0)
 		? ((double)(now.QuadPart - gLastSkyPboTick.QuadPart) * 1000.0 / (double)gSkySnapFreq.QuadPart)
 		: 1e9;
-	if (gWorldHazeSync && (!gHasSkyAvg || sincePboMs >= 25.0)) {
+	if ((gWorldHazeSync || gMist) && (!gHasSkyAvg || sincePboMs >= 25.0)) {
 		gLastSkyPboTick = now;
 		gSkyPboTimerInit = true;
 		++gSkyAvgFrame;
@@ -2675,7 +2678,16 @@ static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 		glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
 		glPixelStorei(GL_PACK_SKIP_ROWS, 0);
 
-		uint8_t mip5[kSkyPboW * kSkyPboH * 4] = {};
+		const int kMipBytes = kSkyPboW * kSkyPboH * 4;
+		uint8_t mip5[2 * kMipBytes] = {}; // what stands behind distant objects, then the raw sky
+		const auto readMips = [&](uint8_t* dst) {
+			glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, dst + kMipBytes);
+			// With the haze bank on, distant objects stand in front of last frame's sky + bank.
+			const bool bank = gMist && gMistDist > 0.0f && gSceneFbo;
+			if (bank) glBindTexture(GL_TEXTURE_2D, TEX_ID_SCENE);
+			glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+			if (bank) glBindTexture(GL_TEXTURE_2D, gSkyTex);
+		};
 		bool haveSample = false;
 
 		if (glfn.hasPbo && gSkyPbo[0] && gSkyPbo[1]) {
@@ -2684,7 +2696,7 @@ static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 			if (!gHasSkyAvg) {
 				// First frame only: sync read so frame 1 immediately gets the right sky haze
 				glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-				glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, mip5);
+				readMips(mip5);
 				haveSample = true;
 			} else {
 				const int readIdx = gSkyPboIdx ^ 1;
@@ -2700,12 +2712,12 @@ static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 			}
 			// Queue async readback into current PBO (returns immediately, zero pipeline flush)
 			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[gSkyPboIdx]);
-			glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
+			readMips((uint8_t*)0); // offsets into the PBO
 			gSkyPboPrimed[gSkyPboIdx] = true;
 			gSkyPboIdx ^= 1;
 			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
 		} else {
-			glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, mip5);
+			readMips(mip5);
 			haveSample = true;
 		}
 
@@ -2724,6 +2736,20 @@ static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 			if (y0 < 0) { y0 = 0; fy = 0.0f; }
 			if (y0 >= kSkyPboH - 1) { y0 = kSkyPboH - 1; fy = 0.0f; }
 			const int y1 = (y0 + 1 < kSkyPboH) ? (y0 + 1) : y0;
+
+			// Is the raw sky there the map's own haze colour? A quarter of the row is enough, as objects inside a base
+			// can hide some of it. Clamped to the bottom row, the horizon is off screen: keep the last answer.
+			if (sampleUvY > 0.5f / (float)kSkyPboH) {
+				int same = 0;
+				for (int x = 0; x < kSkyPboW; ++x) {
+					const uint8_t* c = mip5 + kMipBytes + (y0 * kSkyPboW + x) * 4;
+					const float skyRgb[3] = { c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f };
+					same += fabsf(skyRgb[0] - gFrameStockHaze[0]) < 0.025f && fabsf(skyRgb[1] - gFrameStockHaze[1]) < 0.025f &&
+						fabsf(skyRgb[2] - gFrameStockHaze[2]) < 0.025f;
+				}
+				const float target = (same >= kSkyPboW / 4) ? 1.0f : 0.0f;
+				gStockSky = gHasSkyAvg ? gStockSky + (target - gStockSky) * 0.2f : target;
+			}
 
 			const int xStart = kSkyPboW / 4;
 			const int xEnd = kSkyPboW - xStart;
@@ -3819,6 +3845,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocAlpha >= 0) glfn.glUniform1f(gLocAlpha, gAlpha);
 	if (gLocShowGrid >= 0) glfn.glUniform1i(gLocShowGrid, gShowGrid ? 1 : 0);
 	if (gLocHazeColor >= 0) glfn.glUniform3f(gLocHazeColor, hazeRgb[0], hazeRgb[1], hazeRgb[2]);
+	if (gLocStockSky >= 0) glfn.glUniform1f(gLocStockSky, gStockSky);
 	if (gLocDetailStrength >= 0) glfn.glUniform1f(gLocDetailStrength, gDetailStrength);
 	if (gLocNormalStrength >= 0) glfn.glUniform1f(gLocNormalStrength, gNormalStrength);
 	if (gLocLightingStrength >= 0) glfn.glUniform1f(gLocLightingStrength, gLightingStrength);

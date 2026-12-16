@@ -875,18 +875,27 @@ static void testOpenGL() {
 		glDisable(GL_BLEND);
 		glDisable(GL_CULL_FACE);
 		bool restored = false;
-		auto draw = [&](float clearDepth) {
+		auto draw = [&](float clearDepth, bool stockSky = false) {
 			glClearColor(8 / 255.0f, 8 / 255.0f, 31 / 255.0f, 1.0f);
 			glClearDepth(clearDepth);
 			glDepthMask(GL_TRUE);
 			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-			glEnable(GL_SCISSOR_TEST); // something inside the base, drawn before the bank
+			glEnable(GL_SCISSOR_TEST);
+			if (stockSky) { // green clouds above a flat band of the map's haze colour, like Raindance
+				glScissor(0, 0, 128, 64);
+				glClearColor(0.72f, 0.78f, 0.84f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glScissor(0, 64, 128, 64);
+				glClearColor(0.40f, 0.70f, 0.50f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT);
+			}
+			// something inside the base, drawn before the bank
 			glScissor(20, 20, 10, 10);
 			glClearDepth(0.5);
 			glClear(GL_DEPTH_BUFFER_BIT);
 			glDisable(GL_SCISSOR_TEST);
 			glDepthMask(GL_FALSE);
-			gSkyBlitValid = false;
+			gSkyBlitValid = gHasSkyAvg = false;
 			captureSkySnapshot(0.0f);
 			glfn.glActiveTexture(GL_TEXTURE6);
 			glBindTexture(GL_TEXTURE_2D, gSkyTex);
@@ -894,7 +903,8 @@ static void testOpenGL() {
 			glfn.glUniform1i(gLocMode, 5);
 			glfn.glUniform1i(gLocHasSkyTex, 1);
 			glfn.glUniform3f(gLocHazeColor, 0.72f, 0.78f, 0.84f);
-			glfn.glUniform1f(gLocSkyBlend, 0.05f); // keep the haze colour distinct from the dark sky
+			glfn.glUniform1f(gLocStockSky, gStockSky);
+			glfn.glUniform1f(gLocSkyBlend, stockSky ? 0.85f : 0.05f); // keep the haze colour distinct from the dark sky
 			glfn.glUniform1f(gLocSquareSize, 8.0f);
 			glfn.glUniform1f(gLocHazeDist, 75.0f);
 			glfn.glUniform1f(gLocVisDist, 300.0f);
@@ -927,6 +937,23 @@ static void testOpenGL() {
 		check(memcmp(ahead.data(), p, sizeof(p)) == 0, "Haze bank: gives away no hill past visibleDistance");
 		check(gSceneValid, "Haze bank: scene snapshot taken");
 		check(restored, "Haze bank: GL state restored");
+		float prevHaze[3];
+		memcpy(prevHaze, gFrameStockHaze, sizeof(prevHaze));
+		const float mapHaze[3] = { 0.72f, 0.78f, 0.84f };
+		memcpy(gFrameStockHaze, mapHaze, sizeof(mapHaze));
+		draw(skyDepth, true);
+		const unsigned char* c = p + (58 * 128 + 64) * 4;
+		printf("  bank over a stock sky: (%u,%u,%u), map haze (184,199,214)\n", c[0], c[1], c[2]);
+		check(abs(c[0] - 184) <= 2 && abs(c[1] - 199) <= 2 && abs(c[2] - 214) <= 2,
+			"Haze bank: over a stock sky it is the map's haze colour, not the clouds'");
+		glClearColor(0.40f, 0.70f, 0.50f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		for (int i = 0; i < 6; ++i) { gSkyBlitValid = false; gSkyPboTimerInit = false; captureSkySnapshot(0.95f); }
+		check(gStockSky == 1.0f, "Haze bank: looking up keeps the colour");
+		for (int i = 0; i < 40; ++i) { gSkyBlitValid = false; gSkyPboTimerInit = false; captureSkySnapshot(0.0f); }
+		check(gStockSky < 0.01f, "Haze bank: a custom sky below the horizon is followed instead");
+		gStockSky = 0.0f;
+		memcpy(gFrameStockHaze, prevHaze, sizeof(prevHaze));
 		gMistDist = 0.0f;
 		check(glGetError() == GL_NO_ERROR, "Haze bank: GL_NO_ERROR");
 
