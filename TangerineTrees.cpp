@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.6.1 — All 6 Palettes + Presets + C1 Seam Feathering + Indexed Fast Path & Saved Prefs):
+// Features (v0.6.2 — Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -32,6 +32,8 @@
 //  TangerineTrees::SetLighting(0..2)
 //  TangerineTrees::SetSunDir(x, y, z)
 //  TangerineTrees::SetSkyBlend(0..1)
+//  TangerineTrees::SetSkyClamp(0|1)
+//  TangerineTrees::SetAtmoFog(0..2)
 //  TangerineTrees::SetOcclusion(0..2)
 //  TangerineTrees::SetSkyAmbient(0..1)
 //  TangerineTrees::SetWorldHaze(0|1)
@@ -74,7 +76,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.6.1";
+static const char* VERSION = "0.6.2";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -1285,6 +1287,7 @@ static const char* TERRAIN_VERT_SRC =
 "out vec3 vNormal;\n"
 "out float vOcc;\n"
 "out vec3 vViewDirLocal;\n"
+"out vec3 vViewPos;\n"
 "out float vViewDist;\n"
 "out vec3 vBary;\n"
 "void main() {\n"
@@ -1295,6 +1298,7 @@ static const char* TERRAIN_VERT_SRC =
 "    vNormal = aNormal;\n"
 "    vOcc = aOcc;\n"
 "    vec3 viewPos = (gl_ModelViewMatrix * vec4(aPos, 1.0)).xyz;\n"
+"    vViewPos = viewPos;\n"
 "    vViewDist = length(viewPos);\n"
 "    vec3 vView = -viewPos;\n"
 "    mat3 mv3 = mat3(gl_ModelViewMatrix);\n"
@@ -1312,7 +1316,7 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform sampler2D uLightMap;\n"        // unit 3: 256x256 RGB8 stock baked terrain lightmap (GL_REPEAT)
 "uniform sampler2DArray uNormalArray;\n"// unit 4: NxNxC RGBA8 (R=nx, G=ny, B=roughness, A=microAO)
 "uniform sampler2DArray uDetailArray;\n"// unit 5: 512x512x6 RGBA8 world-space micro-detail (grass,sand,path,conc,snow,ice)
-"uniform sampler2D uSkyTex;\n"          // unit 6: 64x32 mipmapped live rendered sky snapshot (stock or MarmaladeSkies)
+"uniform sampler2D uSkyTex;\n"          // unit 6: 256x128 mipmapped live rendered sky snapshot (stock or MarmaladeSkies)
 "uniform int uMode;\n"                  // 1=PhysMat, 2=Elasticity, 3=LODTier, 4=Orient/Trans, 5=Remaster
 "uniform int uHasTileArray;\n"
 "uniform int uHasNormalArray;\n"
@@ -1331,6 +1335,10 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform vec2 uViewportOrigin;\n"
 "uniform vec2 uViewportSize;\n"
 "uniform float uSkyBlend;\n"
+"uniform int uSkyClamp;\n"
+"uniform float uAtmoFog;\n"
+"uniform float uHazeDist;\n"
+"uniform float uVisDist;\n"
 "uniform float uOcclusionStrength;\n"
 "uniform float uSkyAmbient;\n"
 "uniform float uFacetStrength;\n"
@@ -1346,6 +1354,7 @@ static const char* TERRAIN_FRAG_SRC =
 "in vec3 vNormal;\n"
 "in float vOcc;\n"
 "in vec3 vViewDirLocal;\n"
+"in vec3 vViewPos;\n"
 "in float vViewDist;\n"
 "in vec3 vBary;\n"
 "out vec4 fragColor;\n"
@@ -1734,30 +1743,106 @@ static const char* TERRAIN_FRAG_SRC =
 "        if (uHasSkyTex != 0 && uSkyAmbient > 0.001) {\n"
 "            float lmLum2 = dot(light, vec3(0.299, 0.587, 0.114));\n"
 "            float shadowWeight = 1.0 - smoothstep(0.22, 0.70, lmLum2);\n"
-"            vec3 skyAvg = textureLod(uSkyTex, vec2(0.5, 0.84), 4.0).rgb;\n"
+"            vec3 skyAvg = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
 "            float sLum = dot(skyAvg, vec3(0.299, 0.587, 0.114));\n"
-"            vec3 skySoft = mix(vec3(max(sLum, 0.25)), skyAvg, 0.28);\n"
+"            vec3 skySoft = mix(vec3(max(sLum, 0.08)), skyAvg, 0.30);\n"
 "            col += albedo * skySoft * (0.14 * shadowWeight * clamp(uSkyAmbient, 0.0, 1.0));\n"
 "        }\n"
 "\n"
-"        // Step 5c: Directional atmospheric perspective & live sky-integrated horizon haze (with stock fallback).\n"
+"        // Step 5c: Two-layer per-pixel sky-blended fog:\n"
+"        //   Uses exact per-pixel 2D horizontal distance (length(vViewDirLocal.xy)) against Tribes'\n"
+"        //   live [hazeDist, visibleDist] with map-scaled Layer 1 valley mist, horizon-anchored\n"
+"        //   scatter (never pulling bright overhead nebula clouds down onto mid-range hills), and\n"
+"        //   a back-loaded far dissolve curve so tall mountains emerge cohesively instead of bottom-up.\n"
 "        if (uUseHaze != 0) {\n"
-"            vec3 hazeCol = uHazeColor;\n"
-"            if (uHasSkyTex != 0 && uSkyBlend > 0.001) {\n"
-"                vec2 screenUv = clamp((gl_FragCoord.xy - uViewportOrigin) / max(uViewportSize, vec2(1.0)), 0.0, 1.0);\n"
-"                // Always sample the fresh upper sky band directly above this ridge's horizontal azimuth\n"
-"                // so stock skies never sample stale terrain pixels below the horizon.\n"
-"                vec2 skyUv = vec2(screenUv.x, clamp(max(screenUv.y + 0.08, 0.74), 0.74, 0.94));\n"
-"                vec3 skyHoriz = textureLod(uSkyTex, skyUv, 2.2).rgb;\n"
-"                float hLum = dot(skyHoriz, vec3(0.299, 0.587, 0.114));\n"
-"                vec3 skyTuned = mix(vec3(hLum), skyHoriz, 0.65);\n"
-"                skyTuned = max(skyTuned, vec3(0.16, 0.16, 0.21));\n"
-"                hazeCol = mix(uHazeColor, skyTuned, clamp(uSkyBlend, 0.0, 1.0));\n"
+"            float fragDist = length(vViewPos);\n"
+"            float horizDist = length(vViewDirLocal.xy);\n"
+"            float relHeight = -vViewDirLocal.z;\n"
+"            float uLinear;\n"
+"            float atmoStart = 65.0;\n"
+"            float atmoEnd = 340.0;\n"
+"            if (uVisDist > 1.0 && uVisDist > uHazeDist + 1.0) {\n"
+"                float farSpan = uVisDist - uHazeDist;\n"
+"                float clipMargin = min(clamp(farSpan * 0.08, 12.0, 32.0), farSpan * 0.20);\n"
+"                float farEnd = max(uVisDist - clipMargin, uHazeDist + 8.0);\n"
+"                // Use 2D horizontal distance (with 3D guard only near clip edge) so tall peaks\n"
+"                // aren't penalized for elevation while far tiles still dissolve before culling.\n"
+"                float dFog = max(horizDist, fragDist - 24.0);\n"
+"                uLinear = clamp((dFog - uHazeDist) / max(farEnd - uHazeDist, 1.0), 0.0, 1.0);\n"
+"                // Scale Layer 1 mist range to the map's actual visibleDistance (e.g. 300m on\n"
+"                // DangerousCrossing vs 750m+ on open LT maps) so mountain bases share the same\n"
+"                // gentle atmosphere as upper slopes.\n"
+"                atmoStart = min(65.0, uVisDist * 0.15);\n"
+"                atmoEnd = min(340.0, uVisDist * 0.62);\n"
+"            } else {\n"
+"                uLinear = 1.0 - clamp(vHaze, 0.0, 1.0);\n"
 "            }\n"
-"            float midAerial = smoothstep(70.0, 240.0, vViewDist) * 0.12 * clamp(uSkyBlend, 0.0, 1.0) * (0.35 + 0.65 * clamp(uSkyAmbient, 0.0, 1.0));\n"
-"            col = mix(col, hazeCol, midAerial);\n"
-"            float vis = clamp(vHaze, 0.0, 1.0);\n"
-"            col = mix(hazeCol, col, vis);\n"
+"            // Smooth C1 front-biased Hermite curve: zero slope at BOTH uLinear=0 (no sharp fog-line\n"
+"            // kink at hazeDist) AND uLinear=1 (ultra-soft emergence at farEnd, hiding Tribes' coarse\n"
+"            // visibleDistance clip sphere instead of creating a steep pop-in cliff like u^3).\n"
+"            float tH = uLinear * uLinear * (3.0 - 2.0 * uLinear);\n"
+"            float farFog = tH * (1.5 - 0.5 * tH);\n"
+"            vec3 atmoFogCol = uHazeColor;\n"
+"            vec3 farFogCol = uHazeColor;\n"
+"            if (uHasSkyTex != 0 && uSkyBlend > 0.001) {\n"
+"                float skyB = clamp(uSkyBlend, 0.0, 1.0);\n"
+"                vec2 screenUv = clamp((gl_FragCoord.xy - uViewportOrigin) / max(uViewportSize, vec2(1.0)), 0.0, 1.0);\n"
+"                vec3 rayLocal = -vViewDirLocal;\n"
+"                // Project horizontal horizon along this pixel's azimuth to anchor Layer 1 mist to\n"
+"                // the horizon band, while Layer 2 far dissolve (skyExactUv) samples the exact live\n"
+"                // sky at screenUv.y directly behind each ridge even when pitched downward.\n"
+"                float horizonUvY = 0.0;\n"
+"                if (abs(gl_ProjectionMatrix[3][3]) < 0.5) {\n"
+"                    vec4 clipH = gl_ModelViewProjectionMatrix * vec4(rayLocal.x, rayLocal.y, 0.0, 0.0);\n"
+"                    if (clipH.w > 1e-4) {\n"
+"                        horizonUvY = clamp((clipH.y / clipH.w) * 0.5 + 0.5, 0.0, 0.96);\n"
+"                    } else {\n"
+"                        horizonUvY = (rayLocal.z < 0.0) ? 0.96 : 0.02;\n"
+"                    }\n"
+"                }\n"
+"                float safeY = clamp(max(screenUv.y, horizonUvY + 0.02), 0.02, 0.98);\n"
+"                vec2 skyExactUv = vec2(screenUv.x, (uSkyClamp != 0) ? safeY : screenUv.y);\n"
+"                // Anchor Layer 1 atmospheric mist tightly to the horizon band instead of sampling\n"
+"                // bright high-overhead nebula/aurora clouds onto mid-distance mountain faces.\n"
+"                float horizBandY = clamp(horizonUvY + 0.04, 0.04, 0.90);\n"
+"                vec2 skyBroadUv = vec2(screenUv.x, mix(horizBandY, safeY, 0.35));\n"
+"\n"
+"                vec3 skyBroad = textureLod(uSkyTex, skyBroadUv, 3.8).rgb;\n"
+"                float broadLum = dot(skyBroad, vec3(0.299, 0.587, 0.114));\n"
+"                // Keep Layer 1 atmospheric mist grounded and softly desaturated so mid-range fog\n"
+"                // never glows brighter/more neon than the terrain beneath a vibrant nebula sky.\n"
+"                vec3 skyAtmo = mix(vec3(broadLum), skyBroad, 0.62) * mix(0.84, 1.0, smoothstep(0.45, 0.75, broadLum));\n"
+"                skyAtmo = max(skyAtmo, vec3(0.015, 0.018, 0.028));\n"
+"\n"
+"                // Luminance-adapt bright daytime stock haze when rendered under a dark night sky\n"
+"                // so daytime map fog never bleaches dark MarmaladeSkies ridges into gray cutouts.\n"
+"                float stockLum = max(dot(uHazeColor, vec3(0.299, 0.587, 0.114)), 1e-4);\n"
+"                float adaptW = smoothstep(0.0, 0.5, skyB);\n"
+"                float targetLum = mix(stockLum, min(stockLum, broadLum * 1.15 + 0.02), adaptW);\n"
+"                vec3 stockAdapted = uHazeColor * (targetLum / stockLum);\n"
+"                atmoFogCol = mix(stockAdapted, skyAtmo, skyB);\n"
+"\n"
+"                // Layer 2 per-pixel sky dissolve feathers in across the outer horizon rim\n"
+"                // (farFog 0.45..0.98) so mountains emerge solidly from grounded mist and dissolve\n"
+"                // seamlessly into the exact sky behind each ridge at the clip edge.\n"
+"                float dissolveT = smoothstep(0.45, 0.98, farFog);\n"
+"                float exactLod = mix(3.2, 1.7, dissolveT);\n"
+"                vec3 skyExact = textureLod(uSkyTex, skyExactUv, exactLod).rgb;\n"
+"                float farSkyWeight = 1.0 - pow(1.0 - skyB, 1.0 + 3.0 * dissolveT);\n"
+"                vec3 farTargetCol = mix(atmoFogCol, skyExact, dissolveT);\n"
+"                farFogCol = mix(stockAdapted, farTargetCol, farSkyWeight);\n"
+"            }\n"
+"            // Layer 1: Ground-hugging atmospheric perspective & valley mist (thicker in valleys,\n"
+"            // lighter on elevated crests so ridges rise cleanly out of the mist).\n"
+"            if (uAtmoFog > 0.001) {\n"
+"                float distAtmo = smoothstep(atmoStart, max(atmoEnd, atmoStart + 1.0), horizDist);\n"
+"                float rayEl = clamp(relHeight / max(fragDist, 1.0), -1.0, 1.0);\n"
+"                float heightMod = mix(1.40, 0.50, smoothstep(-0.15, 0.14, rayEl));\n"
+"                float layer1 = clamp(distAtmo * heightMod * 0.20 * clamp(uAtmoFog, 0.0, 2.0), 0.0, 0.45);\n"
+"                col = mix(col, atmoFogCol, layer1);\n"
+"            }\n"
+"            // Layer 2: Far distance sky-dissolve fog (exact Beer-Lambert transmittance with Layer 1).\n"
+"            col = mix(col, farFogCol, farFog);\n"
 "        }\n"
 "        fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n"
 "        return;\n"
@@ -1829,7 +1914,9 @@ static float gDetailStrength = 0.85f;
 static float gNormalStrength = 0.95f;
 static float gLightingStrength = 0.85f;
 static float gSunDir[3] = { -0.6124f, 0.3536f, 0.7071f }; // DangerousCrossing baked sun (az=60, inc=45)
-static float gSkyBlend = 0.80f;
+static float gSkyBlend = 0.85f;
+static bool gSkyClamp = false;
+static float gAtmoFog = 1.00f;
 static float gOcclusionStrength = 0.90f;
 static float gSkyAmbient = 0.38f;
 static float gFacetStrength = 0.0f;
@@ -1857,6 +1944,8 @@ static float gMapStockHaze[3] = { 0.5f, 0.5f, 0.5f };
 static bool gHasMapStockHaze = false;
 static float gLastWrittenWorldHaze[3] = { -1.0f, -1.0f, -1.0f };
 static bool gHasLastWrittenWorldHaze = false;
+static float gLastTrsHazeDist = 0.0f;
+static float gLastTrsVisDist = 0.0f;
 static bool gForceReupload = false;
 static bool gDumpRequested = false;
 
@@ -1901,7 +1990,17 @@ static GLint gLocLightingStrength = -1;
 static GLint gLocSunDir = -1;
 static GLint gLocViewportOrigin = -1;
 static GLint gLocViewportSize = -1;
+static const int kSkyTexW = 256;
+static const int kSkyTexH = 128;
+static const int kSkyPboMip = 3;   // 256x128 -> mip 3 is 32x16 (2048 bytes)
+static const int kSkyPboW = 32;
+static const int kSkyPboH = 16;
+
 static GLint gLocSkyBlend = -1;
+static GLint gLocSkyClamp = -1;
+static GLint gLocAtmoFog = -1;
+static GLint gLocHazeDist = -1;
+static GLint gLocVisDist = -1;
 static GLint gLocOcclusionStrength = -1;
 static GLint gLocSkyAmbient = -1;
 static GLint gLocFacetStrength = -1;
@@ -2214,6 +2313,10 @@ static bool ensureGLReady() {
 	gLocViewportOrigin = glfn.glGetUniformLocation(gTerrainProg, "uViewportOrigin");
 	gLocViewportSize = glfn.glGetUniformLocation(gTerrainProg, "uViewportSize");
 	gLocSkyBlend = glfn.glGetUniformLocation(gTerrainProg, "uSkyBlend");
+	gLocSkyClamp = glfn.glGetUniformLocation(gTerrainProg, "uSkyClamp");
+	gLocAtmoFog = glfn.glGetUniformLocation(gTerrainProg, "uAtmoFog");
+	gLocHazeDist = glfn.glGetUniformLocation(gTerrainProg, "uHazeDist");
+	gLocVisDist = glfn.glGetUniformLocation(gTerrainProg, "uVisDist");
 	gLocOcclusionStrength = glfn.glGetUniformLocation(gTerrainProg, "uOcclusionStrength");
 	gLocSkyAmbient = glfn.glGetUniformLocation(gTerrainProg, "uSkyAmbient");
 	gLocFacetStrength = glfn.glGetUniformLocation(gTerrainProg, "uFacetStrength");
@@ -2241,7 +2344,7 @@ static bool ensureGLReady() {
 		glfn.glActiveTexture(GL_TEXTURE6);
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
 		glBindTexture(GL_TEXTURE_2D, gSkyTex);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSkyTexW, kSkyTexH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2266,7 +2369,7 @@ static bool ensureGLReady() {
 			glfn.glGenBuffers(2, gSkyPbo);
 			for (int i = 0; i < 2; ++i) {
 				glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[i]);
-				glfn.glBufferData(GL_PIXEL_PACK_BUFFER, 4 * 2 * 4, NULL, GL_STREAM_READ);
+				glfn.glBufferData(GL_PIXEL_PACK_BUFFER, kSkyPboW * kSkyPboH * 4, NULL, GL_STREAM_READ);
 				gSkyPboPrimed[i] = false;
 			}
 			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
@@ -2303,11 +2406,75 @@ static bool ensureGLReady() {
 	return true;
 }
 
-// Fast GPU-only downsample (~0.015 ms) of the live rendered sky (stock or MarmaladeSkies)
+// Fast GPU-only downsample (~0.02 ms) of the live rendered sky (stock or MarmaladeSkies)
 // taken immediately before stock terrain draws into the viewport backbuffer.
-// Rate-limited to ~60 Hz blit/mipmap and ~10 Hz async PBO readback so uncapped high-FPS
-// loops avoid hundreds of swapchain resolves and PBO maps per second.
-static void captureSkySnapshot() {
+// Rate-limited to ~125 Hz (8 ms) blit/mipmap for crisp zero-lag sky-dissolve tracking during
+// fast camera turns and ~10 Hz (100 ms) async PBO readback for distant building/tower fog sync.
+// Compute the screen-space UV.y (0=bottom, 1=top) of a sky band just below the projected
+// world horizon, adjusted downward with camera pitch so distant 300m structures/bridges
+// match the below-horizon haze behind them instead of overhead clouds.
+static float computeBelowHorizonSkyUvY(const char* cam, float fallbackCamFwdZ) {
+	float cz = isfinite(fallbackCamFwdZ) ? fallbackCamFwdZ : 0.0f;
+	if (cz < -1.0f) cz = -1.0f;
+	else if (cz > 1.0f) cz = 1.0f;
+
+	const float downPitch = (cz < 0.0f) ? -cz : 0.0f;
+	float targetSinZ = -(0.105f + 0.55f * downPitch);
+	if (targetSinZ < -0.45f) targetSinZ = -0.45f;
+	const float targetCosZ = sqrtf((std::max)(1e-4f, 1.0f - targetSinZ * targetSinZ));
+
+	float horizonUvY = 0.5f;
+	float sampleUvY = 0.44f;
+	bool usedCameraProj = false;
+
+	if (cam && *(const int*)(cam + 0x04) == 0) {
+		const float* m = (const float*)(cam + 0x74);
+		const float fWsY = *(const float*)(cam + 0x15c);
+		const float fWcX = *(const float*)(cam + 0x160);
+		const float fWcY = *(const float*)(cam + 0x164);
+		const float fNear = *(const float*)(cam + 0x1a8);
+		if (isfinite(fWsY) && isfinite(fWcX) && isfinite(fWcY) && isfinite(fNear) &&
+			isfinite(m[2]) && isfinite(m[5]) && isfinite(m[8]) &&
+			fabsf(fWsY) > 1e-5f && fabsf(fNear) > 1e-5f) {
+			const float camFwdZProj = fWcX * m[2] + fNear * m[5] + fWcY * m[8];
+			const float camUpZProj = fWsY * m[8];
+			if (fabsf(camUpZProj) > 1e-4f) {
+				horizonUvY = 0.5f - 0.5f * (camFwdZProj / camUpZProj);
+				const float sinP = (std::max)(-0.999f, (std::min)(0.999f, m[5]));
+				const float cosP = sqrtf((std::max)(1e-4f, 1.0f - sinP * sinP));
+				const float yCam = targetCosZ * cosP + targetSinZ * sinP;
+				const float zCam = targetSinZ * cosP - targetCosZ * sinP;
+				const float denom = fWsY * (m[8] / cosP);
+				if (yCam > 1e-3f && fabsf(denom) > 1e-5f) {
+					const float ndcY = (fNear * (zCam / yCam) - fWcY) / denom;
+					sampleUvY = 0.5f + 0.5f * ndcY;
+					usedCameraProj = true;
+				}
+			}
+		}
+	}
+
+	if (!usedCameraProj) {
+		const float sinP = (std::max)(-0.99f, (std::min)(0.99f, cz));
+		const float cosP = sqrtf((std::max)(1e-4f, 1.0f - sinP * sinP));
+		horizonUvY = 0.5f - 0.5f * (sinP / cosP);
+		const float yCam = targetCosZ * cosP + targetSinZ * sinP;
+		const float zCam = targetSinZ * cosP - targetCosZ * sinP;
+		sampleUvY = (yCam > 1e-3f) ? (0.5f + 0.5f * (zCam / yCam)) : (horizonUvY - 0.08f);
+	}
+
+	const float minBelow = 0.75f / (float)kSkyPboH;
+	const float maxBelow = 0.22f;
+	if (sampleUvY > horizonUvY - minBelow) sampleUvY = horizonUvY - minBelow;
+	if (sampleUvY < horizonUvY - maxBelow) sampleUvY = horizonUvY - maxBelow;
+
+	const float halfRow = 0.5f / (float)kSkyPboH;
+	if (sampleUvY < halfRow) sampleUvY = halfRow;
+	if (sampleUvY > 1.0f - halfRow) sampleUvY = 1.0f - halfRow;
+	return sampleUvY;
+}
+
+static void captureSkySnapshot(float camFwdZ = 0.0f, const char* cam = NULL) {
 	if (!glfn.hasFboBlit || !gSkyFbo || !gSkyTex) {
 		gHasSkyTex = false;
 		gSkyBlitValid = false;
@@ -2325,7 +2492,7 @@ static void captureSkySnapshot() {
 	const double sinceBlitMs = (gSkyBlitValid && gSkySnapFreq.QuadPart > 0)
 		? ((double)(now.QuadPart - gLastSkyBlitTick.QuadPart) * 1000.0 / (double)gSkySnapFreq.QuadPart)
 		: 1e9;
-	if (gSkyBlitValid && !vpChanged && sinceBlitMs < 16.0) {
+	if (gSkyBlitValid && !vpChanged && sinceBlitMs < 8.0) {
 		gHasSkyTex = true;
 		return;
 	}
@@ -2346,7 +2513,7 @@ static void captureSkySnapshot() {
 	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevDrawFbo);
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gSkyFbo);
 	glfn.glBlitFramebuffer(vp[0], vp[1], vp[0] + vp[2], vp[1] + vp[3],
-		0, 0, 64, 32, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+		0, 0, kSkyTexW, kSkyTexH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
 	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
 	if (prevScissor) glEnable(GL_SCISSOR_TEST);
@@ -2354,12 +2521,12 @@ static void captureSkySnapshot() {
 	glBindTexture(GL_TEXTURE_2D, gSkyTex);
 	glfn.glGenerateMipmap(GL_TEXTURE_2D);
 
-	// Read back the tiny 4x2 mip (level 4 = 32 bytes) via double-buffered async PBO at ~10 Hz
-	// to sync Tribes' global world fog color (buildings/bases/bridges) with the live sky.
+	// Read back the 32x16 mip (level 3 = 2048 bytes) via double-buffered async PBO at ~40 Hz (25 ms)
+	// to sync Tribes' global world fog color (buildings/bases/towers) with the live horizon sky.
 	const double sincePboMs = (gSkyPboTimerInit && gSkySnapFreq.QuadPart > 0)
 		? ((double)(now.QuadPart - gLastSkyPboTick.QuadPart) * 1000.0 / (double)gSkySnapFreq.QuadPart)
 		: 1e9;
-	if (gWorldHazeSync && (!gHasSkyAvg || sincePboMs >= 100.0)) {
+	if (gWorldHazeSync && (!gHasSkyAvg || sincePboMs >= 25.0)) {
 		gLastSkyPboTick = now;
 		gSkyPboTimerInit = true;
 		++gSkyAvgFrame;
@@ -2373,7 +2540,7 @@ static void captureSkySnapshot() {
 		glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
 		glPixelStorei(GL_PACK_SKIP_ROWS, 0);
 
-		uint8_t mip4[4 * 2 * 4] = {};
+		uint8_t mip5[kSkyPboW * kSkyPboH * 4] = {};
 		bool haveSample = false;
 
 		if (glfn.hasPbo && gSkyPbo[0] && gSkyPbo[1]) {
@@ -2382,7 +2549,7 @@ static void captureSkySnapshot() {
 			if (!gHasSkyAvg) {
 				// First frame only: sync read so frame 1 immediately gets the right sky haze
 				glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-				glGetTexImage(GL_TEXTURE_2D, 4, GL_RGBA, GL_UNSIGNED_BYTE, mip4);
+				glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, mip5);
 				haveSample = true;
 			} else {
 				const int readIdx = gSkyPboIdx ^ 1;
@@ -2390,7 +2557,7 @@ static void captureSkySnapshot() {
 					glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[readIdx]);
 					const void* mapped = glfn.glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
 					if (mapped) {
-						memcpy(mip4, mapped, sizeof(mip4));
+						memcpy(mip5, mapped, sizeof(mip5));
 						haveSample = true;
 						glfn.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
 					}
@@ -2398,12 +2565,12 @@ static void captureSkySnapshot() {
 			}
 			// Queue async readback into current PBO (returns immediately, zero pipeline flush)
 			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gSkyPbo[gSkyPboIdx]);
-			glGetTexImage(GL_TEXTURE_2D, 4, GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
+			glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, (void*)0);
 			gSkyPboPrimed[gSkyPboIdx] = true;
 			gSkyPboIdx ^= 1;
 			glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
 		} else {
-			glGetTexImage(GL_TEXTURE_2D, 4, GL_RGBA, GL_UNSIGNED_BYTE, mip4);
+			glGetTexImage(GL_TEXTURE_2D, kSkyPboMip, GL_RGBA, GL_UNSIGNED_BYTE, mip5);
 			haveSample = true;
 		}
 
@@ -2413,28 +2580,47 @@ static void captureSkySnapshot() {
 		glPixelStorei(GL_PACK_SKIP_ROWS, prevPackSkipRows);
 
 		if (haveSample) {
-			// Average the upper sky band (row y=1 of the 4x2 mip: top 50% of viewport)
-			float r = 0.0f, g = 0.0f, b = 0.0f;
-			for (int x = 0; x < 4; ++x) {
-				const int idx = (1 * 4 + x) * 4;
-				r += mip4[idx + 0] * (1.0f / 255.0f);
-				g += mip4[idx + 1] * (1.0f / 255.0f);
-				b += mip4[idx + 2] * (1.0f / 255.0f);
-			}
-			r *= 0.25f; g *= 0.25f; b *= 0.25f;
+			// Sample just below the projected world horizon (adjusted downward with camera pitch) across
+			// the central 50% horizontal span so distant structures match the sky/haze directly behind them.
+			const float sampleUvY = computeBelowHorizonSkyUvY(cam, camFwdZ);
+			const float sy = sampleUvY * (float)kSkyPboH - 0.5f;
+			int y0 = (int)floorf(sy);
+			float fy = sy - (float)y0;
+			if (y0 < 0) { y0 = 0; fy = 0.0f; }
+			if (y0 >= kSkyPboH - 1) { y0 = kSkyPboH - 1; fy = 0.0f; }
+			const int y1 = (y0 + 1 < kSkyPboH) ? (y0 + 1) : y0;
 
-			// Apply the exact same restrained atmospheric curve as the terrain fragment shader
-			const float hLum = 0.299f * r + 0.587f * g + 0.114f * b;
-			float sr = (std::max)(hLum + (r - hLum) * 0.65f, 0.16f);
-			float sg = (std::max)(hLum + (g - hLum) * 0.65f, 0.16f);
-			float sb = (std::max)(hLum + (b - hLum) * 0.65f, 0.21f);
+			const int xStart = kSkyPboW / 4;
+			const int xEnd = kSkyPboW - xStart;
+			float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f;
+			float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f;
+			for (int x = xStart; x < xEnd; ++x) {
+				const int i0 = (y0 * kSkyPboW + x) * 4;
+				const int i1 = (y1 * kSkyPboW + x) * 4;
+				r0 += mip5[i0 + 0] * (1.0f / 255.0f);
+				g0 += mip5[i0 + 1] * (1.0f / 255.0f);
+				b0 += mip5[i0 + 2] * (1.0f / 255.0f);
+				r1 += mip5[i1 + 0] * (1.0f / 255.0f);
+				g1 += mip5[i1 + 1] * (1.0f / 255.0f);
+				b1 += mip5[i1 + 2] * (1.0f / 255.0f);
+			}
+			const float invSpan = 1.0f / (float)(xEnd - xStart);
+			const float w0 = 1.0f - fy;
+			const float r = (r0 * w0 + r1 * fy) * invSpan;
+			const float g = (g0 * w0 + g1 * fy) * invSpan;
+			const float b = (b0 * w0 + b1 * fy) * invSpan;
+
+			// Keep full horizon chroma and true dark-sky black level (matching terrain far dissolve skyExact).
+			const float sr = (std::max)(0.0f, (std::min)(1.0f, r));
+			const float sg = (std::max)(0.0f, (std::min)(1.0f, g));
+			const float sb = (std::max)(0.0f, (std::min)(1.0f, b));
 			if (!gHasSkyAvg) {
 				gSkyHorizAvg[0] = sr;
 				gSkyHorizAvg[1] = sg;
 				gSkyHorizAvg[2] = sb;
 				gHasSkyAvg = true;
 			} else {
-				const float smooth = 0.35f;
+				const float smooth = 0.55f;
 				gSkyHorizAvg[0] += (sr - gSkyHorizAvg[0]) * smooth;
 				gSkyHorizAvg[1] += (sg - gSkyHorizAvg[1]) * smooth;
 				gSkyHorizAvg[2] += (sb - gSkyHorizAvg[2]) * smooth;
@@ -3373,7 +3559,28 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocSunDir >= 0) glfn.glUniform3f(gLocSunDir, gSunDir[0], gSunDir[1], gSunDir[2]);
 	if (gLocViewportOrigin >= 0) glfn.glUniform2f(gLocViewportOrigin, (float)vp[0], (float)vp[1]);
 	if (gLocViewportSize >= 0) glfn.glUniform2f(gLocViewportSize, (float)vp[2], (float)vp[3]);
+	// Read Tribes 1.40 live [hazeDistance, visibleDistance] from TerrainRenderState
+	// (+0x59e0=visibleDist, +0x59e4=hazeDist, +0x59e8=1/(visibleDist-hazeDist)) with self-verification.
+	float trsVisDist = 0.0f, trsHazeDist = 0.0f;
+	{
+		const float vd = *(const float*)(trs + 0x59e0);
+		const float hd = *(const float*)(trs + 0x59e4);
+		const float invSpan = *(const float*)(trs + 0x59e8);
+		if (isfinite(vd) && isfinite(hd) && isfinite(invSpan) &&
+			vd > 20.0f && vd < 100000.0f && hd >= 0.0f && vd > hd + 1.0f &&
+			fabsf(invSpan * (vd - hd) - 1.0f) < 0.02f) {
+			trsVisDist = vd;
+			trsHazeDist = hd;
+		}
+	}
+
+	gLastTrsHazeDist = trsHazeDist;
+	gLastTrsVisDist = trsVisDist;
 	if (gLocSkyBlend >= 0) glfn.glUniform1f(gLocSkyBlend, gSkyBlend);
+	if (gLocSkyClamp >= 0) glfn.glUniform1i(gLocSkyClamp, gSkyClamp ? 1 : 0);
+	if (gLocAtmoFog >= 0) glfn.glUniform1f(gLocAtmoFog, gAtmoFog);
+	if (gLocHazeDist >= 0) glfn.glUniform1f(gLocHazeDist, trsHazeDist);
+	if (gLocVisDist >= 0) glfn.glUniform1f(gLocVisDist, trsVisDist);
 	if (gLocOcclusionStrength >= 0) glfn.glUniform1f(gLocOcclusionStrength, gOcclusionStrength);
 	if (gLocSkyAmbient >= 0) glfn.glUniform1f(gLocSkyAmbient, gSkyAmbient);
 	if (gLocFacetStrength >= 0) glfn.glUniform1f(gLocFacetStrength, gFacetStrength);
@@ -3499,14 +3706,28 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 			if (wantSkySync && ensureGLReady()) {
 				memcpy(gFrameStockHaze, gHasMapStockHaze ? gMapStockHaze : curSurfHaze, sizeof(gFrameStockHaze));
 				gHasFrameStockHaze = true;
-				captureSkySnapshot();
+				float camFwdZ = *(const float*)(camPre + 0x74 + 5 * sizeof(float));
+				if (!isfinite(camFwdZ)) camFwdZ = 0.0f;
+				else if (camFwdZ < -1.0f) camFwdZ = -1.0f;
+				else if (camFwdZ > 1.0f) camFwdZ = 1.0f;
+				captureSkySnapshot(camFwdZ, camPre);
 #ifndef TANGERINE_TEST
 				if (gWorldHazeSync && gHasSkyAvg && gSkyBlend > 0.001f) {
 					const float b = (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
+					const float skyLum = 0.299f * gSkyHorizAvg[0] + 0.587f * gSkyHorizAvg[1] + 0.114f * gSkyHorizAvg[2];
+					const float stockLum = (std::max)(0.299f * gFrameStockHaze[0] + 0.587f * gFrameStockHaze[1] + 0.114f * gFrameStockHaze[2], 1e-4f);
+					const float adaptT = (b >= 0.5f) ? 1.0f : (b * 2.0f);
+					const float adaptW = adaptT * adaptT * (3.0f - 2.0f * adaptT);
+					const float cappedLum = (std::min)(stockLum, skyLum * 1.15f + 0.02f);
+					const float targetLum = stockLum + (cappedLum - stockLum) * adaptW;
+					const float stockScale = targetLum / stockLum;
+					const float oneMinusB = 1.0f - b;
+					const float oneMinusB2 = oneMinusB * oneMinusB;
+					const float bWorld = 1.0f - oneMinusB2 * oneMinusB2;
 					float synced[3] = {
-						gFrameStockHaze[0] * (1.0f - b) + gSkyHorizAvg[0] * b,
-						gFrameStockHaze[1] * (1.0f - b) + gSkyHorizAvg[1] * b,
-						gFrameStockHaze[2] * (1.0f - b) + gSkyHorizAvg[2] * b
+						(std::min)(1.0f, (std::max)(0.0f, gFrameStockHaze[0] * stockScale * (1.0f - bWorld) + gSkyHorizAvg[0] * bWorld)),
+						(std::min)(1.0f, (std::max)(0.0f, gFrameStockHaze[1] * stockScale * (1.0f - bWorld) + gSkyHorizAvg[1] * bWorld)),
+						(std::min)(1.0f, (std::max)(0.0f, gFrameStockHaze[2] * stockScale * (1.0f - bWorld) + gSkyHorizAvg[2] * bWorld))
 					};
 					setSurfaceHazeColor(surfPre, synced);
 					memcpy(gLastWrittenWorldHaze, synced, sizeof(gLastWrittenWorldHaze));
@@ -3752,7 +3973,28 @@ static const char* __cdecl cmdSetSkyBlend(void*, int, int argc, const char** arg
 	gSkyBlend = v;
 	char buf[32];
 	snprintf(buf, sizeof(buf), "%.2f", gSkyBlend);
-	print("TangerineTrees: sky horizon haze blend = %s", buf);
+	print("TangerineTrees: sky horizon dissolve blend = %s", buf);
+	return "True";
+}
+
+static const char* __cdecl cmdSetSkyClamp(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gSkyClamp = v != 0;
+	print("TangerineTrees: far sky-dissolve horizon clamp = %s",
+		gSkyClamp ? "on (legacy safeY)" : "off (exact screenUv.y)");
+	return "True";
+}
+
+static const char* __cdecl cmdSetAtmoFog(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 2.0f) v = 2.0f;
+	gAtmoFog = v;
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.2f", gAtmoFog);
+	print("TangerineTrees: layer-1 atmospheric & valley height fog = %s", buf);
 	return "True";
 }
 
@@ -3956,6 +4198,7 @@ struct VisualPreset {
 	float lighting;
 	float occlusion;
 	float skyBlend;
+	float atmoFog;
 	float skyAmbient;
 	float facets;
 	float edges;
@@ -3967,13 +4210,13 @@ struct VisualPreset {
 };
 
 static const VisualPreset kPresets[] = {
-	{ "balanced",    "Natural balanced remaster (default)",               8.0f, 0.85f, 0.95f, 0.85f, 0.90f, 0.80f, 0.38f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "punchy",      "Bold relief, deep valleys & warm mineral sheen",    8.0f, 1.25f, 1.50f, 1.40f, 1.55f, 0.85f, 0.45f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "competitive", "Clean ski clarity, subtle slope facets, no noise",  8.0f, 0.00f, 0.45f, 0.00f, 0.35f, 0.65f, 0.10f, 0.30f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "classic",     "Pure crisp 512px tiles + stock lightmap & sky fog", 8.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.78f, 0.00f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   8.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 0.85f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",8.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.72f, 0.10f, 0.35f, 0.00f, 1.00f, 0.0f, 1.00f, 0.00f, true },
-	{ "picmip",      "Quake picmip: faded matte ground, slope shading, no grid", 8.0f, 0.00f, 0.00f, 0.00f, 0.35f, 0.72f, 0.08f, 0.42f, 0.00f, 0.00f, 4.5f, 0.52f, 0.45f, true },
+	{ "balanced",    "Natural balanced remaster (default)",               8.0f, 0.85f, 0.95f, 0.85f, 0.90f, 0.85f, 1.00f, 0.38f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "punchy",      "Bold relief, deep valleys & warm mineral sheen",    8.0f, 1.25f, 1.50f, 1.40f, 1.55f, 0.88f, 1.15f, 0.45f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "competitive", "Clean ski clarity, subtle slope facets, no noise",  8.0f, 0.00f, 0.45f, 0.00f, 0.35f, 0.72f, 0.35f, 0.10f, 0.30f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "classic",     "Pure crisp 512px tiles + stock lightmap & sky fog", 8.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.80f, 0.50f, 0.00f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   8.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 1.40f, 0.85f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",8.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.75f, 0.30f, 0.10f, 0.35f, 0.00f, 1.00f, 0.0f, 1.00f, 0.00f, true },
+	{ "picmip",      "Quake picmip: faded matte ground, slope shading, no grid", 8.0f, 0.00f, 0.00f, 0.00f, 0.35f, 0.75f, 0.30f, 0.08f, 0.42f, 0.00f, 0.00f, 4.5f, 0.52f, 0.45f, true },
 };
 static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
 static int gCurrentPreset = 0;
@@ -4022,6 +4265,7 @@ static void applyPresetInternal(int idx, bool announce, bool autoEnable) {
 	gLightingStrength = p.lighting;
 	gOcclusionStrength = p.occlusion;
 	gSkyBlend = p.skyBlend;
+	gAtmoFog = p.atmoFog;
 	gSkyAmbient = p.skyAmbient;
 	gFacetStrength = p.facets;
 	gEdgeStrength = p.edges;
@@ -4114,6 +4358,7 @@ static void resetToDefaults() {
 	gAlpha = 0.55f;
 	gShowGrid = true;
 	gUseHaze = true;
+	gSkyClamp = false;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
@@ -4195,6 +4440,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
 	tryFloat("skyblend", gSkyBlend, 0.0f, 1.0f);
+	tryFloat("atmofog", gAtmoFog, 0.0f, 2.0f);
 	tryFloat("skyambient", gSkyAmbient, 0.0f, 1.0f);
 	tryFloat("facets", gFacetStrength, 0.0f, 2.0f);
 	tryFloat("edges", gEdgeStrength, 0.0f, 2.0f);
@@ -4280,6 +4526,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gLightingStrength - p.lighting) > 1e-3f) fprintf(fp, "Lighting=%.2f\n", gLightingStrength);
 	if (fabsf(gOcclusionStrength - p.occlusion) > 1e-3f) fprintf(fp, "Occlusion=%.2f\n", gOcclusionStrength);
 	if (fabsf(gSkyBlend - p.skyBlend) > 1e-3f) fprintf(fp, "SkyBlend=%.2f\n", gSkyBlend);
+	if (fabsf(gAtmoFog - p.atmoFog) > 1e-3f) fprintf(fp, "AtmoFog=%.2f\n", gAtmoFog);
 	if (fabsf(gSkyAmbient - p.skyAmbient) > 1e-3f) fprintf(fp, "SkyAmbient=%.2f\n", gSkyAmbient);
 	if (fabsf(gFacetStrength - p.facets) > 1e-3f) fprintf(fp, "Facets=%.2f\n", gFacetStrength);
 	if (fabsf(gEdgeStrength - p.edges) > 1e-3f) fprintf(fp, "Edges=%.2f\n", gEdgeStrength);
@@ -4357,11 +4604,11 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
 	char line[280];
 	snprintf(line, sizeof(line),
-		"  Mode: %s | preset=%s [%d/%d] | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
+		"  Mode: %s | preset=%s [%d/%d] | haze=%s | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f fog=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
 		modeName(gMode), kPresets[gCurrentPreset].name, gCurrentPreset + 1, kPresetCount,
 		gUseHaze ? "on" : "off", gAniso,
 		gDetailStrength, gNormalStrength, gLightingStrength,
-		gSkyBlend, gOcclusionStrength, gSkyAmbient,
+		gSkyBlend, gAtmoFog, gOcclusionStrength, gSkyAmbient,
 		gFacetStrength, gPolyGridStrength,
 		gPicmip, gSaturation, gShadowLift);
 	print("%s", line);
@@ -4374,10 +4621,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gImageCache.size(), (double)gImageCacheBytes / (1024.0 * 1024.0));
 	print("%s", line);
 	snprintf(line, sizeof(line),
-		"  Frame: sqSize=%dm verts=%d tris=%d (L0=%d L0dyn=%d Mid=%d Far=%d) | pass=%.3fms",
+		"  Frame: sqSize=%dm verts=%d tris=%d (L0=%d L0dyn=%d Mid=%d Far=%d) | fogRange=%.0f..%.0fm | pass=%.3fms",
 		gStats.squareSize, gStats.trsVertCount, gStats.emittedTris,
 		gStats.level0Squares, gStats.level0DynSquares, gStats.midSquares, gStats.farSquares,
-		gStats.lastRenderMs);
+		gLastTrsHazeDist, gLastTrsVisDist, gStats.lastRenderMs);
 	print("%s", line);
 	return "True";
 }
@@ -4403,6 +4650,8 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetLighting", cmdSetLighting, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunDir", cmdSetSunDir, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyBlend", cmdSetSkyBlend, 0);
+	addCommand(console, 0, "TangerineTrees::SetSkyClamp", cmdSetSkyClamp, 0);
+	addCommand(console, 0, "TangerineTrees::SetAtmoFog", cmdSetAtmoFog, 0);
 	addCommand(console, 0, "TangerineTrees::SetOcclusion", cmdSetOcclusion, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyAmbient", cmdSetSkyAmbient, 0);
 	addCommand(console, 0, "TangerineTrees::SetWorldHaze", cmdSetWorldHaze, 0);

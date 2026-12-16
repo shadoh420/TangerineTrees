@@ -143,15 +143,17 @@ static void testLogic() {
 
 		applyPresetInternal(6, false, true); // picmip
 		gSkyBlend = 0.62f;                   // custom override on top of preset
+		gAtmoFog = 1.25f;
 		const std::string iniPath = "Release\\test_tangerine_prefs.ini";
 		check(savePrefsToFile(iniPath), "savePrefsToFile writes clean .ini");
 
 		resetToDefaults();
-		check(gMode == 5 && gCurrentPreset == 0 && fabsf(gPicmip) < 1e-4f, "resetToDefaults restores balanced");
+		check(gMode == 5 && gCurrentPreset == 0 && fabsf(gPicmip) < 1e-4f && fabsf(gAtmoFog - 1.0f) < 1e-3f,
+			"resetToDefaults restores balanced");
 
 		check(loadPrefsFromFile(iniPath), "loadPrefsFromFile reads saved .ini");
 		check(gMode == 5 && gCurrentPreset == 6 && fabsf(gPicmip - 4.5f) < 1e-3f &&
-			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
+			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gAtmoFog - 1.25f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
 			"ini round-trip restores preset and fine-tune override");
 
 		// Verify switching preset in .ini clears stale knobs cleanly
@@ -364,6 +366,9 @@ static void testOpenGL() {
 		glfn.glUniform2f(gLocViewportOrigin, 0.0f, 0.0f);
 		glfn.glUniform2f(gLocViewportSize, 128.0f, 128.0f);
 		glfn.glUniform1f(gLocSkyBlend, 0.0f);
+		glfn.glUniform1f(gLocAtmoFog, 0.0f);
+		glfn.glUniform1f(gLocHazeDist, 0.0f);
+		glfn.glUniform1f(gLocVisDist, 0.0f);
 		glfn.glUniform1f(gLocOcclusionStrength, 0.0f);
 		glfn.glUniform1f(gLocSkyAmbient, 0.0f);
 		glfn.glUniform1f(gLocFacetStrength, 0.0f);
@@ -423,7 +428,8 @@ static void testOpenGL() {
 			glfn.glUniform1f(gLocDetailStrength, 0.85f);
 			glfn.glUniform1f(gLocNormalStrength, 0.95f);
 			glfn.glUniform1f(gLocLightingStrength, 0.85f);
-			glfn.glUniform1f(gLocSkyBlend, 0.80f);
+			glfn.glUniform1f(gLocSkyBlend, 0.85f);
+			glfn.glUniform1f(gLocAtmoFog, 1.00f);
 			glfn.glUniform1f(gLocOcclusionStrength, 0.90f);
 			glfn.glUniform1f(gLocSkyAmbient, 0.38f);
 			glfn.glUniform1f(gLocFacetStrength, 0.0f);
@@ -439,7 +445,8 @@ static void testOpenGL() {
 			glfn.glUniform1f(gLocNormalStrength, 0.85f);
 			glfn.glUniform1f(gLocLightingStrength, 0.65f);
 			glfn.glUniform1f(gLocOcclusionStrength, 0.55f);
-			glfn.glUniform1f(gLocSkyBlend, 0.72f);
+			glfn.glUniform1f(gLocSkyBlend, 0.75f);
+			glfn.glUniform1f(gLocAtmoFog, 0.30f);
 			glfn.glUniform1f(gLocSkyAmbient, 0.10f);
 			glfn.glUniform1f(gLocFacetStrength, 0.55f);
 			glfn.glUniform1f(gLocEdgeStrength, 0.35f);
@@ -454,7 +461,8 @@ static void testOpenGL() {
 			glfn.glUniform1f(gLocNormalStrength, 0.0f);
 			glfn.glUniform1f(gLocLightingStrength, 0.0f);
 			glfn.glUniform1f(gLocOcclusionStrength, 0.35f);
-			glfn.glUniform1f(gLocSkyBlend, 0.72f);
+			glfn.glUniform1f(gLocSkyBlend, 0.75f);
+			glfn.glUniform1f(gLocAtmoFog, 0.30f);
 			glfn.glUniform1f(gLocSkyAmbient, 0.08f);
 			glfn.glUniform1f(gLocFacetStrength, 0.42f);
 			glfn.glUniform1f(gLocEdgeStrength, 0.0f);
@@ -466,6 +474,239 @@ static void testOpenGL() {
 			glFinish();
 			GLenum errPicmip = glGetError();
 			check(errPicmip == GL_NO_ERROR, "Mode 5 Preset 7 (picmip LOD + fade + shadow lift, no grid) GL_NO_ERROR");
+
+			// Verify Two-Layer Sky-Dissolve Fog: dark aurora sky behind bright-haze daytime map
+			// must dissolve far ridges (vHaze=0) into exact left/right sky colors with zero gray floor!
+			{
+				glEnable(GL_SCISSOR_TEST);
+				glScissor(0, 0, 64, 128);
+				glClearColor(0.03f, 0.02f, 0.08f, 1.0f); // Left half: deep night indigo
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				glScissor(64, 0, 64, 128);
+				glClearColor(0.06f, 0.32f, 0.36f, 1.0f); // Right half: teal aurora glow
+				glClear(GL_COLOR_BUFFER_BIT);
+				glDisable(GL_SCISSOR_TEST);
+
+				gSkyBlitValid = false;
+				gHasSkyAvg = false;
+				captureSkySnapshot(0.0f);
+
+				// Upload far-clip terrain quad (vHaze = 0.0)
+				DiagVert farQuad[6];
+				memcpy(farQuad, quad, sizeof(quad));
+				for (int i = 0; i < 6; ++i) farQuad[i].haze = 0.0f;
+				glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
+				glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(farQuad), farQuad, GL_STREAM_DRAW);
+
+				glfn.glActiveTexture(GL_TEXTURE6);
+				glBindTexture(GL_TEXTURE_2D, gSkyTex);
+				glfn.glUseProgram(gTerrainProg);
+				glfn.glUniform1i(gLocHasSkyTex, 1);
+				glfn.glUniform1i(gLocUseHaze, 1);
+				glfn.glUniform3f(gLocHazeColor, 0.72f, 0.78f, 0.84f); // Bright daytime stock haze
+				glfn.glUniform1f(gLocSkyBlend, 0.85f);
+				glfn.glUniform1f(gLocAtmoFog, 1.00f);
+				glfn.glUniform1f(gLocPicmip, 0.0f);
+				glfn.glUniform1f(gLocSaturation, 1.0f);
+				glfn.glUniform1f(gLocShadowLift, 0.0f);
+				glfn.glUniform1f(gLocFacetStrength, 0.0f);
+				glDrawArrays(GL_TRIANGLES, 0, 6);
+				glFinish();
+
+				unsigned char farPx[128 * 128 * 4] = {};
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, farPx);
+				const int offL = (96 * 128 + 20) * 4;
+				const int offR = (96 * 128 + 108) * 4;
+				printf("  Two-layer far dissolve: left=(%u,%u,%u) right=(%u,%u,%u) avg=(%.3f,%.3f,%.3f)\n",
+					farPx[offL], farPx[offL + 1], farPx[offL + 2],
+					farPx[offR], farPx[offR + 1], farPx[offR + 2],
+					gSkyHorizAvg[0], gSkyHorizAvg[1], gSkyHorizAvg[2]);
+				check(farPx[offL] < 18 && farPx[offL + 1] < 18 && farPx[offL + 2] < 32,
+					"Far ridge dissolves into dark night sky with zero gray floor cutout");
+				check(farPx[offR] < 32 && farPx[offR + 1] > 65 && farPx[offR + 2] > 75,
+					"Far ridge tracks spatial teal aurora sky gradient directly behind ridge");
+				check(gSkyHorizAvg[0] < 0.14f && gSkyHorizAvg[1] < 0.22f && gSkyHorizAvg[2] < 0.26f,
+					"World/building sky haze avg stays dark under night aurora (no 0.16/0.21 gray floor)");
+
+				// Verify uSkyBlend=0.0 still falls back cleanly to pure stock haze
+				glfn.glUniform1f(gLocSkyBlend, 0.0f);
+				glDrawArrays(GL_TRIANGLES, 0, 6);
+				glFinish();
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, farPx);
+				check(farPx[offL] > 170 && farPx[offL + 1] > 185 && farPx[offL + 2] > 200,
+					"SetSkyBlend(0) cleanly restores pure stock haze fallback");
+
+				// Verify per-pixel radial fog ([uHazeDist, uVisDist]): even if vertex vHaze=1.0,
+				// pixels near uVisDist (within clipMargin) reach 100% sky dissolve before tile culling!
+				DiagVert radialQuad[6];
+				memcpy(radialQuad, quad, sizeof(quad));
+				for (int i = 0; i < 6; ++i) {
+					radialQuad[i].x += 730.0f; // 730m horizontal distance (inside uVisDist=750m, past farEnd=720m)
+					radialQuad[i].haze = 1.0f; // deliberately stale vertex haze
+				}
+				glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(radialQuad), radialQuad, GL_STREAM_DRAW);
+				glMatrixMode(GL_PROJECTION);
+				glPushMatrix();
+				glLoadIdentity();
+				glOrtho(730, 794, 0, 64, -100, 100);
+				glfn.glUniform1f(gLocSkyBlend, 0.85f);
+				glfn.glUniform1f(gLocHazeDist, 375.0f);
+				glfn.glUniform1f(gLocVisDist, 750.0f);
+				glDrawArrays(GL_TRIANGLES, 0, 6);
+				glFinish();
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, farPx);
+				check(farPx[offL] < 18 && farPx[offL + 1] < 18 && farPx[offL + 2] < 32,
+					"Per-pixel radial fog reaches 100% sky dissolve before Tribes' uVisDist clip boundary");
+				glPopMatrix();
+				glMatrixMode(GL_MODELVIEW);
+				glfn.glUniform1f(gLocHazeDist, 0.0f);
+				glfn.glUniform1f(gLocVisDist, 0.0f);
+
+				// Verify pitched-down perspective camera (KilikenDangerousCrossing3 75..300m):
+				// When camera is pitched down 25 deg, projected horizon sits high in the upper magenta
+				// sky band (uv.y ~ 0.73), while 290m distant terrain sits below the horizon in the
+				// lower dark-slate sky band (uv.y < 0.45). Far dissolve (skyExactUv) must match the
+				// actual dark-slate sky behind the ridge (uSkyClamp=0) instead of silhouetting magenta!
+				{
+					glEnable(GL_SCISSOR_TEST);
+					glScissor(0, 0, 128, 64);
+					glClearColor(0.10f, 0.18f, 0.24f, 1.0f); // Lower half (below horizon): cool dark slate
+					glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+					glScissor(0, 64, 128, 64);
+					glClearColor(0.82f, 0.14f, 0.72f, 1.0f); // Upper half (above horizon): bright magenta nebula
+					glClear(GL_COLOR_BUFFER_BIT);
+					glDisable(GL_SCISSOR_TEST);
+
+					gSkyBlitValid = false;
+					captureSkySnapshot(-0.42f);
+
+					// Far ridge quad at x=290m, y=-300..300m, z=-320..0m (below camera at z=150m)
+					DiagVert pitchedFarQuad[6] = {
+						{ 290.0f, -300.0f, -320.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+						{ 290.0f,  300.0f, -320.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+						{ 290.0f,  300.0f,    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+						{ 290.0f, -300.0f, -320.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+						{ 290.0f,  300.0f,    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+						{ 290.0f, -300.0f,    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+					};
+					glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(pitchedFarQuad), pitchedFarQuad, GL_STREAM_DRAW);
+
+					// Camera at (0, 0, 150) looking +X pitched down 25 deg (+Z_local = UP)
+					const float alignMat[16] = {
+						 0.0f,    0.0f, -1.0f, 0.0f, // +X_local -> -Z_eye
+						-1.0f,    0.0f,  0.0f, 0.0f, // +Y_local -> -X_eye
+						 0.0f,    1.0f,  0.0f, 0.0f, // +Z_local -> +Y_eye
+						 0.0f, -150.0f,  0.0f, 1.0f  // cam at z_local = 150m
+					};
+					glMatrixMode(GL_PROJECTION);
+					glPushMatrix();
+					glLoadIdentity();
+					glFrustum(-1.0, 1.0, -1.0, 1.0, 1.0, 1000.0);
+					glMatrixMode(GL_MODELVIEW);
+					glPushMatrix();
+					glLoadIdentity();
+					glRotatef(25.0f, 1.0f, 0.0f, 0.0f);
+					glMultMatrixf(alignMat);
+
+					glfn.glActiveTexture(GL_TEXTURE6);
+					glBindTexture(GL_TEXTURE_2D, gSkyTex);
+					glfn.glUniform1f(gLocSkyBlend, 0.85f);
+					glfn.glUniform1f(gLocHazeDist, 75.0f);
+					glfn.glUniform1f(gLocVisDist, 300.0f);
+					glfn.glUniform1i(gLocSkyClamp, 0);
+					glDrawArrays(GL_TRIANGLES, 0, 6);
+					glFinish();
+
+					unsigned char pitchPx[128 * 128 * 4] = {};
+					glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, pitchPx);
+					const int offBelow = (28 * 128 + 64) * 4; // uv.y ~ 0.22, well below horizonUvY ~ 0.73
+					printf("  Pitched-down far dissolve (uSkyClamp=0): ridge=(%u,%u,%u) expect~(26,46,61)\n",
+						pitchPx[offBelow], pitchPx[offBelow + 1], pitchPx[offBelow + 2]);
+					check(pitchPx[offBelow] < 40 && pitchPx[offBelow + 1] > pitchPx[offBelow] + 10 &&
+						pitchPx[offBelow + 2] > pitchPx[offBelow + 1],
+						"Pitched-down far ridge dissolves into exact screenUv.y sky behind it (no magenta horizon-clamp silhouette)");
+
+					// Verify SetSkyClamp(1) A/B toggle reproduces legacy safeY horizon-clamped sample
+					glClear(GL_DEPTH_BUFFER_BIT);
+					glfn.glUniform1i(gLocSkyClamp, 1);
+					glDrawArrays(GL_TRIANGLES, 0, 6);
+					glFinish();
+					glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, pitchPx);
+					printf("  Pitched-down far dissolve (uSkyClamp=1): ridge=(%u,%u,%u) expect~(209,36,184)\n",
+						pitchPx[offBelow], pitchPx[offBelow + 1], pitchPx[offBelow + 2]);
+					check(pitchPx[offBelow] > 170 && pitchPx[offBelow] > pitchPx[offBelow + 1] + 110,
+						"SetSkyClamp(1) A/B toggle reproduces legacy horizon-clamped far sample");
+
+					glfn.glUniform1i(gLocSkyClamp, 0);
+					glfn.glUniform1f(gLocHazeDist, 0.0f);
+					glfn.glUniform1f(gLocVisDist, 0.0f);
+					glPopMatrix();
+					glMatrixMode(GL_PROJECTION);
+					glPopMatrix();
+					glMatrixMode(GL_MODELVIEW);
+				}
+
+				// Verify structure/bridge sky haze (gSkyHorizAvg) samples just below the projected
+				// horizon (adjusted for camera pitch & live TS::Camera FOV) rather than overhead clouds:
+				{
+					// Simulate Dangerous Crossing pitched down ~22 deg at wide FOV (fWsY/fNear = 1.33 -> horizonUvY ~ 0.640):
+					char fakeCam[0x1c0] = {};
+					*(int*)(fakeCam + 0x04) = 0; // perspective camera
+					float* cm = (float*)(fakeCam + 0x74);
+					const float sinP = -0.371f;  // ~21.8 deg downward pitch
+					const float cosP = sqrtf(1.0f - sinP * sinP);
+					cm[0] = 1.0f; cm[1] = 0.0f; cm[2] = 0.0f;
+					cm[3] = 0.0f; cm[4] = cosP; cm[5] = sinP;
+					cm[6] = 0.0f; cm[7] = -sinP; cm[8] = cosP;
+					*(float*)(fakeCam + 0x158) = 2.36f; // fWsX
+					*(float*)(fakeCam + 0x15c) = 1.33f; // fWsY (wide FOV)
+					*(float*)(fakeCam + 0x160) = 0.0f;  // fWcX
+					*(float*)(fakeCam + 0x164) = 0.0f;  // fWcY
+					*(float*)(fakeCam + 0x1a8) = 1.0f;  // fNear
+
+					const float uvSamplePitch = computeBelowHorizonSkyUvY(fakeCam, sinP);
+					const float uvHorizonPitch = 0.5f - 0.5f * (sinP / (1.33f * cosP)); // ~0.650
+					check(uvSamplePitch < uvHorizonPitch - 0.04f && uvSamplePitch > 0.45f,
+						"computeBelowHorizonSkyUvY places pitched-down wide-FOV sample cleanly below projected horizon");
+
+					// Render two-band sky split at the projected horizon y = 83/128 (uv.y = 0.648):
+					// below horizon = pale neutral haze (0.76, 0.76, 0.76); above horizon = bright green clouds (0.20, 0.85, 0.30)
+					glEnable(GL_SCISSOR_TEST);
+					glScissor(0, 0, 128, 83);
+					glClearColor(0.76f, 0.76f, 0.76f, 1.0f);
+					glClear(GL_COLOR_BUFFER_BIT);
+					glScissor(0, 83, 128, 128 - 83);
+					glClearColor(0.20f, 0.85f, 0.30f, 1.0f);
+					glClear(GL_COLOR_BUFFER_BIT);
+					// Also paint bright green clouds down the extreme left/right wide-FOV corners (x < 20, x >= 108)
+					glScissor(0, 48, 20, 35);
+					glClear(GL_COLOR_BUFFER_BIT);
+					glScissor(108, 48, 20, 35);
+					glClear(GL_COLOR_BUFFER_BIT);
+					glDisable(GL_SCISSOR_TEST);
+
+					gSkyBlitValid = false;
+					gHasSkyAvg = false;
+					gLastSkyPboTick.QuadPart = 0;
+					captureSkySnapshot(sinP, fakeCam);
+					printf("  Pitched-down structure gSkyHorizAvg: (%.3f, %.3f, %.3f) expect~(0.760, 0.760, 0.760)\n",
+						gSkyHorizAvg[0], gSkyHorizAvg[1], gSkyHorizAvg[2]);
+					check(fabsf(gSkyHorizAvg[0] - 0.76f) < 0.03f &&
+						fabsf(gSkyHorizAvg[1] - 0.76f) < 0.03f &&
+						fabsf(gSkyHorizAvg[2] - 0.76f) < 0.03f,
+						"Pitched-down structure gSkyHorizAvg matches below-horizon haze without overhead or edge-cloud bleed");
+
+					// Verify extreme pitches stay finite and bounded inside texture UV range
+					const float uvDownSteep = computeBelowHorizonSkyUvY(NULL, -0.95f);
+					const float uvUpSteep = computeBelowHorizonSkyUvY(NULL, 0.95f);
+					check(isfinite(uvDownSteep) && uvDownSteep >= 0.03f && uvDownSteep <= 0.97f &&
+						isfinite(uvUpSteep) && uvUpSteep >= 0.03f && uvUpSteep <= 0.97f,
+						"computeBelowHorizonSkyUvY clamps extreme upward/downward pitches safely");
+				}
+
+				// Restore original quad buffer
+				glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STREAM_DRAW);
+			}
 		}
 	}
 
