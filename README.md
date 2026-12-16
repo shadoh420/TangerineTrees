@@ -8,6 +8,10 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\` and `detail\`) into your Tribes `plugins\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
+### Recommended: xLoader
+
+Tribes 1.40 can sometimes crash while starting, most likely because the stock plugin loader (`rasadhlp.dll`) loads plugins on a second thread while the game is still running its own startup scripts. This can happen with or without TangerineTrees. Smokey's [xLoader](https://tr1bes.us/plugins/3) loads plugins on the game's own thread instead, so we recommend it. Follow its readme: it replaces `Tribes.exe` (keep a copy of yours) and needs `rasadhlp.dll` removed. Without xLoader, TangerineTrees still works; if the game crashes while starting, start it again.
+
 ## Goals & constraints
 
 1. **Preserve material identity and placement.** Grass stays grass, dirt stays dirt, sand stays sand, and paths stay recognizable so gameplay properties (such as grenade bounce) remain predictable at speed.
