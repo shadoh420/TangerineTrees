@@ -209,6 +209,21 @@ static void testLogic() {
 		check(fabsf(edge[0] * edge[0] + edge[1] * edge[1] + edge[2] * edge[2] - 1.0f) < 1e-4f && edge[2] > 0.0f,
 			"per-map normals wrap at the grid edge");
 	}
+
+	// Level-0 triangle list: rotated squares, a triangle with an out-of-range vertex, a bad edge and a null square.
+	{
+		const TerrainEdge edges[4] = { {0, 1, 0xffff, 0}, {3, 2, 0xffff, 0}, {5, 9, 0xffff, 0}, {4, 6, 0xffff, 0} };
+		uint16_t sq[4][8] = {};
+		sq[0][0] = 0; sq[0][2] = 1;
+		sq[1][0] = 0; sq[1][2] = 1; sq[1][7] = 1; // flag byte 0x0e: rotate
+		sq[2][0] = 2; sq[2][2] = 3;               // vertex 9 is past vertCount 8: first triangle skipped
+		sq[3][0] = 7; sq[3][2] = 1;               // edge 7 does not exist
+		const uint16_t* list[5] = { sq[0], sq[1], sq[2], sq[3], nullptr };
+		std::vector<uint16_t> idx(1, 42);
+		emitLevel0ListIdx(list, 5, edges, 4, 8, idx);
+		const std::vector<uint16_t> want = { 42, 0, 1, 2, 0, 2, 3, 1, 2, 3, 1, 3, 0, 5, 6, 4 };
+		check(idx == want, "level-0 triangle list matches, skips and appends as before");
+	}
 }
 
 static void testOpenGL() {

@@ -1108,9 +1108,10 @@ static inline void pushTriIdx(std::vector<uint16_t>& indices,
 	indices.push_back(i2);
 }
 
-static void emitLevel0SquareIdx(const uint16_t* sq, const TerrainEdge* edges, int edgeCount,
-	int vertCount, std::vector<uint16_t>& indices) {
-	if (!sq || sq[0] >= (uint32_t)edgeCount || sq[2] >= (uint32_t)edgeCount) return;
+// A level-0 square's two triangles written at out, skipping one whose vertex is out of range. Returns 0, 3 or 6.
+static inline int emitLevel0SquareTo(const uint16_t* sq, const TerrainEdge* edges, int edgeCount,
+	int vertCount, uint16_t* out) {
+	if (!sq || sq[0] >= (uint32_t)edgeCount || sq[2] >= (uint32_t)edgeCount) return 0;
 	uint16_t v[4];
 	v[0] = edges[sq[0]].v0;
 	v[1] = edges[sq[0]].v1;
@@ -1121,8 +1122,26 @@ static void emitLevel0SquareIdx(const uint16_t* sq, const TerrainEdge* edges, in
 		uint16_t tmp = v[0];
 		v[0] = v[1]; v[1] = v[2]; v[2] = v[3]; v[3] = tmp;
 	}
-	pushTriIdx(indices, v[0], v[1], v[2], vertCount);
-	pushTriIdx(indices, v[0], v[2], v[3], vertCount);
+	int n = 0;
+	if ((int)v[0] < vertCount && (int)v[1] < vertCount && (int)v[2] < vertCount) {
+		out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+		n = 3;
+	}
+	if ((int)v[0] < vertCount && (int)v[2] < vertCount && (int)v[3] < vertCount) {
+		out[n] = v[0]; out[n + 1] = v[2]; out[n + 2] = v[3];
+		n += 3;
+	}
+	return n;
+}
+
+// Appends n level-0 squares, sizing the list once instead of growing it per triangle.
+static void emitLevel0ListIdx(const uint16_t* const* list, int n, const TerrainEdge* edges, int edgeCount,
+	int vertCount, std::vector<uint16_t>& indices) {
+	const size_t base = indices.size();
+	indices.resize(base + (size_t)n * 6);
+	uint16_t* out = indices.data() + base;
+	for (int s = 0; s < n; ++s) out += emitLevel0SquareTo(list[s], edges, edgeCount, vertCount, out);
+	indices.resize((size_t)(out - indices.data()));
 }
 
 static void emitSubdividedSquareIdx(const uint16_t* sq, const TerrainEdge* edges, int edgeCount,
@@ -1573,6 +1592,9 @@ static const char* TERRAIN_FRAG_SRC =
 "    // Mode 5: Remaster Pipeline (Step 2 Albedo + Step 3 World Detail + Step 4 Normals/Roughness/Lighting)\n"
 "    if (uMode == 5) {\n"
 "        if (uHasTileArray == 0 || uTileSliceCount <= 0) discard;\n"
+"        // The haze bank (uMist) is drawn in the fog colour alone: skip the surface it never shows.\n"
+"        vec3 col = vec3(0.0);\n"
+"        if (uMist == 0) {\n"
 "        bool wantNrm = (uNormalStrength > 0.001 || uLightingStrength > 0.001) && (uHasNormalArray != 0);\n"
 "        vec3 albedo;\n"
 "        vec2 baseNrmXY;\n"
@@ -1710,7 +1732,7 @@ static const char* TERRAIN_FRAG_SRC =
 "        }\n"
 "\n"
 "        // Step 4: Per-material normal map, roughness, micro-AO & exact zero-mean stock-anchored lighting.\n"
-"        vec3 col = albedo * light;\n"
+"        col = albedo * light;\n"
 "        if (uNormalStrength > 0.001 || uLightingStrength > 0.001) {\n"
 "            float nLen2 = dot(vNormal, vNormal);\n"
 "            vec3 Nmacro = (nLen2 > 1e-8) ? (vNormal * inversesqrt(nLen2)) : vec3(0.0, 0.0, 1.0);\n"
@@ -1823,6 +1845,7 @@ static const char* TERRAIN_FRAG_SRC =
 "            vec3 skySoft = mix(vec3(max(sLum, 0.08)), skyAvg, 0.30);\n"
 "            col += albedo * skySoft * (0.14 * shadowWeight * clamp(uSkyAmbient, 0.0, 1.0));\n"
 "        }\n"
+"        } // uMist == 0\n"
 "\n"
 "        // Step 5c: Two-layer per-pixel sky-blended fog:\n"
 "        //   Uses exact per-pixel 2D horizontal distance (length(vViewDirLocal.xy)) against Tribes'\n"
@@ -3704,17 +3727,12 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 				const int sqN = *(const int*)(bucket + 0x04);
 				const uint16_t* const* sqList = *(const uint16_t* const* const*)(bucket + 0x14);
 				if (!sqList || sqN <= 0 || sqN > 65536) continue;
-				for (int s = 0; s < sqN; ++s) {
-					emitLevel0SquareIdx(sqList[s], edges, edgeCount, vertCount, gIndices);
-					l0Count++;
-				}
+				emitLevel0ListIdx(sqList, sqN, edges, edgeCount, vertCount, gIndices);
+				l0Count += sqN;
 			}
 		}
-		if (l0DynList && l0DynCount > 0 && l0DynCount <= 65536) {
-			for (int s = 0; s < l0DynCount; ++s) {
-				emitLevel0SquareIdx(l0DynList[s], edges, edgeCount, vertCount, gIndices);
-			}
-		}
+		if (l0DynList && l0DynCount > 0 && l0DynCount <= 65536)
+			emitLevel0ListIdx(l0DynList, l0DynCount, edges, edgeCount, vertCount, gIndices);
 		if (midList && midCount > 0 && midCount <= 65536) {
 			for (int s = 0; s < midCount; ++s) {
 				emitSubdividedSquareIdx(midList[s], edges, edgeCount, vertCount, gIndices);
