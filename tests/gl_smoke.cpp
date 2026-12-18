@@ -889,6 +889,46 @@ static void testOpenGL() {
 		QueryPerformanceCounter(&gLastSkyBlitTick);
 		check(!beginStructureFog(surf, st), "Structure fog: invalid haze range falls back to stock");
 
+		// Building relief: runs without a sky snapshot, leaves opaque (engine) textures exactly as fixed-function
+		// draws them, shades a swapped texture (alpha 254 = layer 0) and restores unit 7.
+		GLuint reliefTex = 0, keep7 = 0;
+		glGenTextures(1, &reliefTex);
+		glGenTextures(1, &keep7);
+		const unsigned char slope[4] = { 255, 255, 128, 0 }; // steepest slope towards the light: x1.5
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, slope);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		gBldReliefTex = reliefTex;
+		gLastSkyBlitTick.QuadPart -= gSkySnapFreq.QuadPart; // stale: relief alone must bind the program
+		auto drawRelief = [&]() {
+			fog[0] = 1000.0f; fog[1] = 2000.0f;
+			const bool ok = beginStructureFog(surf, st, true, true);
+			if (ok) { glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			return ok;
+		};
+		check(drawRelief() && maxDiff(ref) <= 1, "Building relief: engine textures (alpha 255) draw exactly as stock");
+		const unsigned char swapped[4] = { 200, 100, 60, 254 };
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, swapped);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		bool lit = drawRelief();
+		for (int c = 0; c < 3 && lit; ++c) lit = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(ref[(64 * 128 + 32) * 4 + c] * 1.5f)) <= 2;
+		GLint tex7 = -1;
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &tex7);
+		glfn.glActiveTexture((GLenum)active);
+		check(lit && active == GL_TEXTURE1 && (GLuint)tex7 == keep7 && glGetError() == GL_NO_ERROR,
+			"Building relief: swapped texture shaded x1.5 at full slope, unit 7 restored");
+		gBldReliefTex = 0;
+		glDeleteTextures(1, &reliefTex);
+		glDeleteTextures(1, &keep7);
+
 		glDisableClientState(GL_VERTEX_ARRAY);
 		glfn.glActiveTexture(GL_TEXTURE1);
 		glDisable(GL_TEXTURE_2D);
