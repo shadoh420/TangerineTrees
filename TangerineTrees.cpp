@@ -4728,6 +4728,38 @@ static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
 	return "True";
 }
 
+// Lets scripts such as the terrain menu read what the other commands set.
+static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
+	static char result[32];
+	std::string key = argc > 1 && argv[1] ? argv[1] : "";
+	for (char& c : key) c = (char)tolower((unsigned char)c);
+	float v;
+	if (key == "presetname") return kPresets[gCurrentPreset].name;
+	if (key == "enabled") v = gMode > 0 ? 1.0f : 0.0f;
+	else if (key == "preset") v = (float)(gCurrentPreset + 1);
+	else if (key == "presetcount") v = (float)kPresetCount;
+	else if (key == "aniso") v = gAniso;
+	else if (key == "detail") v = gDetailStrength;
+	else if (key == "normals") v = gNormalStrength;
+	else if (key == "lighting") v = gLightingStrength;
+	else if (key == "occlusion") v = gOcclusionStrength;
+	else if (key == "skyblend") v = gSkyBlend;
+	else if (key == "atmofog") v = gAtmoFog;
+	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
+	else if (key == "facets") v = gFacetStrength;
+	else if (key == "polygrid") v = gPolyGridStrength;
+	else if (key == "picmip") v = gPicmip;
+	else if (key == "saturation") v = gSaturation;
+	else if (key == "shadowlift") v = gShadowLift;
+	else {
+		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
+			"occlusion | skyblend | atmofog | mist | facets | polygrid | picmip | saturation | shadowlift)");
+		return "";
+	}
+	snprintf(result, sizeof(result), "%g", v);
+	return result;
+}
+
 // ---------------------------------------------------------------------------------------
 // Preferences persistence: plugins\TangerineTrees.ini
 
@@ -5071,6 +5103,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::Preset", cmdPreset, 0);
 	addCommand(console, 0, "TangerineTrees::NextPreset", cmdNextPreset, 0);
 	addCommand(console, 0, "TangerineTrees::ListPresets", cmdListPresets, 0);
+	addCommand(console, 0, "TangerineTrees::Get", cmdGet, 0);
 	addCommand(console, 0, "TangerineTrees::Save", cmdSavePrefs, 0);
 	addCommand(console, 0, "TangerineTrees::SavePrefs", cmdSavePrefs, 0);
 	addCommand(console, 0, "TangerineTrees::Load", cmdLoadPrefs, 0);

@@ -8,6 +8,16 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\` and `detail\`) into your Tribes `plugins\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
+### In-game menu
+
+Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` folder. It needs a config with LastHope's `Core\Hud.cs`.
+
+- `Alt+T` opens or closes the menu. Closing it saves your settings.
+- Up and down choose a line; left and right change it while you watch the terrain behind it.
+- Under the binds in Options you can set your own keys for **Terrain menu**, **Terrain remaster on/off** and **Next terrain preset**.
+
+The menu shows the remaster on/off switch, the preset, picmip, saturation, shadow lift, valley shading, sky colour fog, near mist, the haze bank, anisotropy, ground detail, normal maps, lighting, slope facets and the square grid. Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
+
 ### Recommended: xLoader
 
 Tribes 1.40 can sometimes crash while starting, most likely because the stock plugin loader (`rasadhlp.dll`) loads plugins on a second thread while the game is still running its own startup scripts. This can happen with or without TangerineTrees. Smokey's [xLoader](https://tr1bes.us/plugins/3) loads plugins on the game's own thread instead, so we recommend it. Follow its readme: it replaces `Tribes.exe` (keep a copy of yours) and needs `rasadhlp.dll` removed. Without xLoader, TangerineTrees still works; if the game crashes while starting, start it again.
@@ -80,6 +90,8 @@ build.cmd         :: builds TangerineTrees.dll
       detail_concrete.png
       detail_snow.png
       detail_ice.png
+<Tribes>\config\Modules\
+  TerrainPicker.acs.cs  :: optional in-game menu (Alt+T)
 ```
 
 Reload textures live in-game at any time with `TangerineTrees::Reload();`.
@@ -120,6 +132,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
+| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `facets`, `polygrid`, `picmip`, `saturation` or `shadowlift` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
 ## Saving settings (`plugins\TangerineTrees.ini`)
