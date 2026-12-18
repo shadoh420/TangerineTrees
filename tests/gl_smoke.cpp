@@ -1056,6 +1056,133 @@ static void testOpenGL() {
 		glDeleteTextures(1, &keep);
 	}
 
+	// Building remaster: a fake engine texture cache holds an 8x8 "building" texture (4 levels) and a look-alike.
+	// The tick swaps only the building texture, colour-scaled to the engine's level 0; Mode 0 puts every level back
+	// byte for byte; after a cache flush (generation bump) the restore writes nothing.
+	{
+		check(ensureGLReady(), "Buildings: GL ready");
+		auto pattern = [](int x, int y, int c, int seed) {
+			return (unsigned char)(20 + ((x * 37 + y * 91 + c * 13 + seed * 57) % 100));
+		};
+		GLuint tex = 0, other = 0, keep = 0;
+		glGenTextures(1, &tex);
+		glGenTextures(1, &other);
+		glGenTextures(1, &keep);
+		std::vector<std::vector<unsigned char>> orig;
+		for (int level = 0, s = 8; s >= 1; ++level, s /= 2) {
+			orig.emplace_back((size_t)s * s * 4);
+			for (int y = 0; y < s; ++y)
+				for (int x = 0; x < s; ++x)
+					for (int c = 0; c < 4; ++c) orig.back()[((size_t)y * s + x) * 4 + c] = c == 3 ? 255 : pattern(x, y, c, level);
+		}
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
+			glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+		std::vector<unsigned char> look(8 * 8 * 4, 255);
+		for (int i = 0; i < 64; ++i)
+			for (int c = 0; c < 3; ++c) look[i * 4 + c] = pattern(i % 8, i / 8, c, 5) ^ (unsigned char)(i * 29);
+		glBindTexture(GL_TEXTURE_2D, other);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, look.data());
+		glBindTexture(GL_TEXTURE_2D, keep);
+		glfn.glActiveTexture(GL_TEXTURE2);
+
+		// Master: 32x32, each 4x4 block twice as bright as the original's pixel, so the colour fit halves it.
+		std::vector<unsigned char> mas(32 * 32 * 4);
+		for (int y = 0; y < 32; ++y)
+			for (int x = 0; x < 32; ++x)
+				for (int c = 0; c < 4; ++c)
+					mas[((size_t)y * 32 + x) * 4 + c] = c == 3 ? 255 : (unsigned char)(2 * orig[0][((size_t)(y / 4) * 8 + x / 4) * 4 + c]);
+		BldMaster m;
+		check(makeBuildingMaster("ext_test", orig[0].data(), 8, 8, mas.data(), 32, 32, m) && m.mips.size() == 6,
+			"Buildings: master built with a 32x32..1x1 mip chain");
+
+		char cache[0x20] = {};
+		GLuint names[2] = { other, tex };
+		*(int*)(cache + 0x08) = 2;
+		*(int*)(cache + 0x0c) = 2;
+		*(GLuint**)(cache + 0x18) = names;
+		static char surface[0x2e8] = {};
+		*(char**)(surface + 0x2e4) = cache;
+		volatile int generation = 7;
+		const int prevMode = gMode;
+		gTexGeneration = &generation;
+		gBldSupported = true;
+		gBldEnabled = true;
+		gBldLoaded = true;
+		gBldMasters.assign(1, m);
+		gBldSurface = surface;
+		gMode = 5;
+
+		auto levelOf = [](GLuint t, int level, int& w) {
+			glfn.glActiveTexture(GL_TEXTURE0);
+			GLint prev = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+			glBindTexture(GL_TEXTURE_2D, t);
+			w = 0;
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+			std::vector<unsigned char> px((size_t)(w > 0 ? w * w : 0) * 4);
+			if (w > 0) glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+			glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			return px;
+		};
+		auto unitsKept = [&]() {
+			GLint active = 0, bound = 0;
+			glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+			glfn.glActiveTexture((GLenum)active);
+			return active == GL_TEXTURE2 && bound == (GLint)keep;
+		};
+
+		tickBuildings();
+		int w = 0, wo = 0;
+		const std::vector<unsigned char> l2 = levelOf(tex, 2, w); // 8x8 level of the swapped 32x32
+		levelOf(other, 0, wo);
+		int maxDiff = 0;
+		for (size_t i = 0; i < l2.size() && w == 8; ++i) maxDiff = (std::max)(maxDiff, abs((int)l2[i] - (int)orig[0][i]));
+		levelOf(tex, 0, w);
+		check(gBldSwaps.size() == 1 && w == 32 && wo == 8 && maxDiff <= 1 && unitsKept() && glGetError() == GL_NO_ERROR,
+			"Buildings: only the matching texture swapped, colour-scaled to the engine's, units restored");
+
+		GLint minFilter = 0;
+		gMode = 0;
+		tickBuildings();
+		bool exact = true;
+		for (int level = 0; level < 4; ++level) exact = exact && levelOf(tex, level, w) == orig[level];
+		levelOf(tex, 4, w);
+		const int extra = w;
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
+		glBindTexture(GL_TEXTURE_2D, keep);
+		glfn.glActiveTexture(GL_TEXTURE2);
+		check(exact && extra == 0 && minFilter == GL_LINEAR_MIPMAP_NEAREST && gBldSwaps.empty() && unitsKept() &&
+			glGetError() == GL_NO_ERROR, "Buildings: Mode 0 restores every level byte for byte, the filter and the units");
+
+		gMode = 5;
+		tickBuildings();
+		const size_t swapped = gBldSwaps.size();
+		generation = 8; // the engine flushed its cache: these names are no longer ours
+		gMode = 0;
+		tickBuildings();
+		levelOf(tex, 0, w);
+		check(swapped == 1 && w == 32 && gBldSwaps.empty() && glGetError() == GL_NO_ERROR,
+			"Buildings: after a cache flush the restore writes nothing");
+
+		gMode = prevMode;
+		gBldSurface = NULL;
+		gBldSupported = false;
+		gBldMasters.clear();
+		gTexGeneration = (const volatile int*)0x006c7354;
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glDeleteTextures(1, &tex);
+		glDeleteTextures(1, &other);
+		glDeleteTextures(1, &keep);
+	}
+
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
 	{
 		GLuint oldProg = gTerrainProg;

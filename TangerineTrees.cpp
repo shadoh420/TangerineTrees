@@ -2313,7 +2313,10 @@ static GLuint buildProgram(const char* vsrc, const char* fsrc) {
 	return prog;
 }
 
+static void dropBuildingSwaps(bool contextLost);
+
 static void resetGLHandlesForNewContext() {
+	dropBuildingSwaps(true); // the old context's textures are gone with it
 	gTerrainProg = 0;
 	gStructProg = 0;
 	gVbo = 0;
@@ -4161,6 +4164,281 @@ static void endStructureFog(const StructFogState& st) {
 	glfn.glUseProgram((GLuint)st.program);
 }
 
+// ---------------------------------------------------------------------------------------
+// Building remaster: puts remastered pixels into the engine's own building textures, keeping the engine's texture
+// name, so the stock draw and the structure-fog shader use them unchanged. Files: plugins\TangerineTrees\buildings\
+// <name>.png (master) and <name>.ref.png (the in-game original it replaces, used to recognise it).
+// 1.40's TextureCache (FUN_00426ba0) appends every name it creates to an array (count +0x08, names +0x18, cache at
+// Surface+0x2e4); its flush (FUN_00427050) deletes them all and bumps a generation counter. So one int read per
+// frame tells when the swaps are gone, and only names added since the last frame are inspected.
+static const volatile int* gTexGeneration = (const volatile int*)0x006c7354;
+static const char* gBldSurface = NULL; // OpenGL::Surface, taken from the interior hook
+static bool gBldSupported = false;     // the engine code above matches 1.40
+static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
+
+struct BldMaster {
+	std::string name;
+	int rw, rh, mw, mh;
+	std::vector<float> ref;                 // in-game original as grey, zero mean, unit length
+	std::vector<uint8_t> avg;               // master box-averaged to rw x rh, for the colour fit
+	std::vector<std::vector<uint8_t>> mips; // master mip chain, RGBA
+};
+struct BldSwap {
+	GLuint name;
+	int swapLevels;
+	GLint minFilter;
+	GLfloat aniso;
+	std::vector<int> lw, lh;
+	std::vector<std::vector<uint8_t>> px; // the engine's own levels, for the restore
+};
+struct BldLoad { std::string dir; std::vector<BldMaster> out; volatile LONG done; };
+static std::vector<BldMaster> gBldMasters;
+static std::vector<BldSwap> gBldSwaps;
+static BldLoad* gBldLoad = NULL;
+static bool gBldLoaded = false;
+static int gBldGeneration = INT_MIN; // INT_MIN: nothing swapped or scanned
+static int gBldScanned = 0;          // names of the engine's array already inspected
+
+static void dropBuildingSwaps(bool contextLost) { // forget, without GL: the names are dead or about to be reused
+	gBldSwaps.clear();
+	gBldScanned = 0;
+	gBldGeneration = INT_MIN;
+	if (contextLost) gBldSurface = NULL;
+}
+
+static bool greyUnit(const uint8_t* rgba, size_t n, std::vector<float>& out) {
+	out.resize(n);
+	double mean = 0.0, ss = 0.0;
+	for (size_t i = 0; i < n; ++i) {
+		out[i] = 0.299f * rgba[i * 4] + 0.587f * rgba[i * 4 + 1] + 0.114f * rgba[i * 4 + 2];
+		mean += out[i];
+	}
+	mean /= (double)n;
+	for (float& v : out) { v -= (float)mean; ss += (double)v * v; }
+	if (ss < 1e-3) return false;
+	const float k = (float)(1.0 / sqrt(ss));
+	for (float& v : out) v *= k;
+	return true;
+}
+
+// Box-averages an RGBA image down by whole factors fx, fy.
+static void boxDownRgba(const uint8_t* src, int w, int fx, int fy, uint8_t* dst, int ow, int oh) {
+	const int n = fx * fy;
+	for (int y = 0; y < oh; ++y)
+		for (int x = 0; x < ow; ++x)
+			for (int c = 0; c < 4; ++c) {
+				int sum = 0;
+				for (int j = 0; j < fy; ++j)
+					for (int i = 0; i < fx; ++i) sum += src[(((size_t)(y * fy + j) * w) + x * fx + i) * 4 + c];
+				dst[((size_t)y * ow + x) * 4 + c] = (uint8_t)((sum + n / 2) / n);
+			}
+}
+
+static bool makeBuildingMaster(const std::string& name, const uint8_t* ref, int rw, int rh,
+	const uint8_t* mas, int mw, int mh, BldMaster& m) {
+	if (rw <= 0 || rh <= 0 || mw < rw || mh < rh || mw % rw || mh % rh || (mw & (mw - 1)) || (mh & (mh - 1)))
+		return false;
+	if (!greyUnit(ref, (size_t)rw * rh, m.ref)) return false;
+	m.name = name;
+	m.rw = rw; m.rh = rh; m.mw = mw; m.mh = mh;
+	m.avg.resize((size_t)rw * rh * 4);
+	boxDownRgba(mas, mw, mw / rw, mh / rh, m.avg.data(), rw, rh);
+	m.mips.assign(1, std::vector<uint8_t>(mas, mas + (size_t)mw * mh * 4));
+	for (int w = mw, h = mh; w > 1 || h > 1;) {
+		const int fx = w > 1 ? 2 : 1, fy = h > 1 ? 2 : 1;
+		std::vector<uint8_t> next((size_t)(w / fx) * (h / fy) * 4);
+		boxDownRgba(m.mips.back().data(), w, fx, fy, next.data(), w / fx, h / fy);
+		m.mips.push_back(std::move(next));
+		w /= fx; h /= fy;
+	}
+	return true;
+}
+
+static DWORD WINAPI buildingLoadWorker(LPVOID param) {
+	BldLoad* job = (BldLoad*)param;
+	WicSession wic;
+	WIN32_FIND_DATAA fd;
+	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
+	if (f != INVALID_HANDLE_VALUE) {
+		do {
+			const std::string file(fd.cFileName);
+			const std::string name = file.substr(0, file.size() - 8);
+			CachedImage ref, mas;
+			BldMaster m;
+			if (decodeImageRgbaWic(wic, job->dir + "\\" + file, ref) &&
+				decodeImageRgbaWic(wic, job->dir + "\\" + name + ".png", mas) &&
+				makeBuildingMaster(name, ref.rgba.data(), ref.w, ref.h, mas.rgba.data(), mas.w, mas.h, m))
+				job->out.push_back(std::move(m));
+		} while (FindNextFileA(f, &fd));
+		FindClose(f);
+	}
+	InterlockedExchange(&job->done, 1);
+	return 0;
+}
+
+// The engine's texture name array, or false when the surface or cache does not look like 1.40's.
+static bool readTexCache(const char* surface, const GLuint*& names, int& count) {
+	if (!surface || !isReadableMemoryRange(surface + 0x2e4, sizeof(void*))) return false;
+	const char* cache = *(const char* const*)(surface + 0x2e4);
+	if (!cache || !isReadableMemoryRange(cache, 0x20)) return false;
+	count = *(const int*)(cache + 0x08);
+	const int cap = *(const int*)(cache + 0x0c);
+	names = *(const GLuint* const*)(cache + 0x18);
+	return count >= 0 && count <= cap && cap < (1 << 20) &&
+		(count == 0 || isReadableMemoryRange(names, (size_t)count * sizeof(GLuint)));
+}
+
+// Puts master m into the texture bound on unit 0, with each channel scaled so the master's average matches the
+// engine's level 0 (`live`): the map's palette keeps its look. Saves the engine's levels and filter in s.
+static bool swapBuildingTexture(GLuint name, const BldMaster& m, const std::vector<uint8_t>& live, BldSwap& s) {
+	s.name = name;
+	for (int level = 0; level < 16; ++level) {
+		GLint w = 0, h = 0;
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_HEIGHT, &h);
+		if (w <= 0 || h <= 0) break;
+		s.lw.push_back(w);
+		s.lh.push_back(h);
+		s.px.emplace_back((size_t)w * h * 4);
+		glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, s.px.back().data());
+	}
+	glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &s.minFilter);
+	s.aniso = 1.0f;
+	if (glfn.maxAniso > 1.0f) glGetTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, &s.aniso);
+	if (glGetError() != GL_NO_ERROR || s.px.empty()) return false;
+
+	double sl[3] = {}, sm[3] = {};
+	for (size_t i = 0; i < m.avg.size(); i += 4)
+		for (int c = 0; c < 3; ++c) { sl[c] += live[i + c]; sm[c] += m.avg[i + c]; }
+	uint8_t lut[3][256];
+	for (int c = 0; c < 3; ++c) {
+		const double g = sm[c] > 0.0 ? (std::max)(0.25, (std::min)(4.0, sl[c] / sm[c])) : 1.0;
+		for (int v = 0; v < 256; ++v) lut[c][v] = (uint8_t)(std::min)(255.0, v * g + 0.5);
+	}
+	std::vector<uint8_t> buf;
+	for (size_t level = 0; level < m.mips.size(); ++level) {
+		const std::vector<uint8_t>& src = m.mips[level];
+		buf.resize(src.size());
+		for (size_t i = 0; i < src.size(); i += 4) {
+			buf[i] = lut[0][src[i]];
+			buf[i + 1] = lut[1][src[i + 1]];
+			buf[i + 2] = lut[2][src[i + 2]];
+			buf[i + 3] = 255;
+		}
+		glTexImage2D(GL_TEXTURE_2D, (GLint)level, GL_RGBA8, (std::max)(1, m.mw >> level), (std::max)(1, m.mh >> level),
+			0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+	}
+	s.swapLevels = (int)m.mips.size();
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	if (glfn.maxAniso > 1.0f)
+		glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (std::max)(1.0f, (std::min)(glfn.maxAniso, gAniso)));
+	return glGetError() == GL_NO_ERROR;
+}
+
+// Puts the engine's pixels back, unless the engine has flushed its cache since: then the names are not ours to touch.
+static void restoreBuildingSwaps() {
+	if (!gBldSwaps.empty() && *gTexGeneration == gBldGeneration) {
+		ScopedGlUploadState guard;
+		glfn.glActiveTexture(GL_TEXTURE0);
+		for (const BldSwap& s : gBldSwaps) {
+			if (!glIsTexture(s.name)) continue;
+			glBindTexture(GL_TEXTURE_2D, s.name);
+			for (size_t level = 0; level < s.px.size(); ++level)
+				glTexImage2D(GL_TEXTURE_2D, (GLint)level, GL_RGBA8, s.lw[level], s.lh[level], 0, GL_RGBA,
+					GL_UNSIGNED_BYTE, s.px[level].data());
+			for (int level = (int)s.px.size(); level < s.swapLevels; ++level) // the master's extra levels
+				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, s.minFilter);
+			if (glfn.maxAniso > 1.0f) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, s.aniso);
+		}
+	}
+	dropBuildingSwaps(false);
+}
+
+// Runs once per frame. Costs two int reads when nothing is new; inspects at most 64 new names, reads back at most
+// 4 of them and swaps at most one texture per frame.
+static void tickBuildings() {
+	if (!gBldSupported || !gGlReady || wglGetCurrentContext() != gLastContext) return;
+	if (!gBldEnabled || gMode != 5) {
+		if (gBldGeneration != INT_MIN) restoreBuildingSwaps();
+		return;
+	}
+	if (!gBldLoaded) {
+		if (!gBldLoad) {
+			gBldLoad = new BldLoad();
+			gBldLoad->dir = getPluginSubdir("TangerineTrees\\buildings");
+			gBldLoad->done = 0;
+			HANDLE t = CreateThread(NULL, 0, buildingLoadWorker, gBldLoad, 0, NULL);
+			if (t) CloseHandle(t);
+			else gBldLoad->done = 1;
+			return;
+		}
+		if (InterlockedCompareExchange(&gBldLoad->done, 0, 0) == 0) return;
+		gBldMasters = std::move(gBldLoad->out);
+		delete gBldLoad;
+		gBldLoad = NULL;
+		gBldLoaded = true;
+		print("TangerineTrees: %s building masters loaded", std::to_string(gBldMasters.size()).c_str());
+	}
+	const GLuint* names = NULL;
+	int count = 0;
+	if (gBldMasters.empty() || !readTexCache(gBldSurface, names, count)) return;
+	if (*gTexGeneration != gBldGeneration || count < gBldScanned) {
+		dropBuildingSwaps(false); // flushed: the engine deleted every name
+		gBldGeneration = *gTexGeneration;
+	}
+	if (gBldScanned >= count) return;
+
+	ScopedGlUploadState guard;
+	glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+	glPixelStorei(GL_PACK_ALIGNMENT, 4);
+	glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+	glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+	GLint packBuf = 0;
+	if (glfn.hasPbo) {
+		glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuf);
+		if (packBuf) glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	}
+	glfn.glActiveTexture(GL_TEXTURE0);
+	while (glGetError() != GL_NO_ERROR) {}
+	std::vector<uint8_t> live;
+	std::vector<float> grey;
+	for (int inspected = 0, readbacks = 0; gBldScanned < count && inspected < 64 && readbacks < 4; ++inspected) {
+		const GLuint name = names[gBldScanned++];
+		if (!glIsTexture(name)) continue;
+		glBindTexture(GL_TEXTURE_2D, name);
+		GLint w = 0, h = 0, fmt = 0;
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
+		bool sized = false;
+		for (const BldMaster& m : gBldMasters) sized |= m.rw == w && m.rh == h;
+		if (!sized || fmt != GL_RGBA8 || glGetError() != GL_NO_ERROR) continue;
+		live.resize((size_t)w * h * 4);
+		glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, live.data());
+		++readbacks;
+		bool opaque = true;
+		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
+		if (glGetError() != GL_NO_ERROR || !opaque || !greyUnit(live.data(), (size_t)w * h, grey)) continue;
+		// A true match correlates 1.000 on every map measured; look-alike textures reach 0.96.
+		const BldMaster* best = NULL;
+		float bestCorr = 0.99f;
+		for (const BldMaster& m : gBldMasters) {
+			if (m.rw != w || m.rh != h) continue;
+			float c = 0.0f;
+			for (size_t i = 0; i < grey.size(); ++i) c += grey[i] * m.ref[i];
+			if (c >= bestCorr) { bestCorr = c; best = &m; }
+		}
+		if (!best) continue;
+		BldSwap s;
+		if (swapBuildingTexture(name, *best, live, s)) gBldSwaps.push_back(std::move(s));
+		break; // one upload per frame
+	}
+	if (packBuf) glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packBuf);
+	glPopClientAttrib();
+}
+
 #ifndef TANGERINE_TEST
 // InteriorShape::RenderImage::render vtable hook: recolours fog only. Scoping, culling, geometry and the
 // stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
@@ -4169,6 +4447,7 @@ static void* gOrigInteriorRender = NULL;
 static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	StructFogState st;
 	bool active = false;
+	if (rc) gBldSurface = *(const char* const*)rc;
 	// With the camera inside a building the engine draws that building before the terrain, so the sky has to be
 	// sampled and the haze bank drawn here: at the terrain it would be painted over the walls.
 	if (self && rc && gBackdrop == BackdropPending && gMode == 5 && gHasTileArray && gSkyBlend > 0.001f) {
@@ -4735,6 +5014,14 @@ static int dumpTextures(const std::string& dir) {
 	return written;
 }
 
+static const char* __cdecl cmdSetBuildings(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gBldEnabled = v != 0; // the swap or restore happens at the next frame
+	print("TangerineTrees: building remaster = %s", gBldEnabled ? "on" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdDumpTextures(void*, int, int, const char**) {
 	gDumpTexturesPending = true; // GL work waits for the next frame
 	return "True";
@@ -5285,6 +5572,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gStats.level0Squares, gStats.level0DynSquares, gStats.midSquares, gStats.farSquares,
 		gLastTrsHazeDist, gLastTrsVisDist, gStats.lastRenderMs);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Buildings: %s | masters=%d swapped=%d | engine names scanned=%d",
+		!gBldSupported ? "unavailable" : gBldEnabled ? "on" : "off", (int)gBldMasters.size(), (int)gBldSwaps.size(),
+		gBldScanned);
+	print("%s", line);
 	return "True";
 }
 
@@ -5331,6 +5622,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::ResetPrefs", cmdResetPrefs, 0);
 	addCommand(console, 0, "TangerineTrees::Bench", cmdBench, 0);
 	addCommand(console, 0, "TangerineTrees::DumpTextures", cmdDumpTextures, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildings", cmdSetBuildings, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);
@@ -5387,6 +5679,13 @@ static void setup() {
 	if (!isInteriorHookSupported() ||
 		installHook(INTERIOR_RENDER_SLOT, (void*)hookInteriorRender, gOrigInteriorRender) == HookFailed)
 		print("TangerineTrees: structure sky fog unavailable; structures keep the flat haze colour.");
+	// Building remaster: the texture cache's flush (generation counter, name count) and bind (Surface+0x2e4).
+	static const BYTE flushFn[13] = { 0x83, 0x05, 0x54, 0x73, 0x6c, 0x00, 0x01, 0x56, 0x8b, 0xf1, 0x8b, 0x46, 0x08 };
+	static const BYTE bindFn[13] = { 0x53, 0x55, 0x8b, 0x6c, 0x24, 0x0c, 0x56, 0x8b, 0xb5, 0xe4, 0x02, 0x00, 0x00 };
+	gBldSupported = gOrigInteriorRender && isReadableMemoryRange((const void*)0x00427050, 13) &&
+		isReadableMemoryRange((const void*)0x00423c30, 13) && isReadableMemoryRange((const void*)gTexGeneration, 4) &&
+		memcmp((const void*)0x00427050, flushFn, 13) == 0 && memcmp((const void*)0x00423c30, bindFn, 13) == 0;
+	if (!gBldSupported) print("TangerineTrees: building remaster unavailable on this Tribes.exe.");
 
 	setVariable("TangerineTrees::Loaded", "True");
 	if (*CONSOLE)
@@ -5412,6 +5711,7 @@ static void __stdcall onFrame() {
 	pollAsyncDecodeJob();
 	tickBench();
 	tickDumpTextures();
+	tickBuildings();
 	gBackdrop = BackdropPending;
 }
 
