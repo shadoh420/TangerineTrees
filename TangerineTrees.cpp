@@ -3790,7 +3790,8 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	glDepthFunc(GL_LEQUAL);
 	glDepthMask(GL_FALSE);
 	glEnable(GL_POLYGON_OFFSET_FILL);
-	glPolygonOffset(-0.5f, -1.0f);
+	// Constant bias only: a slope factor pulls steep far slopes forward over the near crest's outline.
+	glPolygonOffset(0.0f, -1.0f);
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_STENCIL_TEST);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
