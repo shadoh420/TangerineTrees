@@ -168,6 +168,47 @@ static void testLogic() {
 		DeleteFileA(iniPath.c_str());
 		resetToDefaults();
 	}
+
+	{
+		// The per-map normals equal the per-frame ones wherever a vertex has all its triangles: a 20x20-square
+		// patch of a 257x257 map, built with the same checkerboard diagonals, compared on its inner vertices.
+		std::vector<float> h(257 * 257);
+		for (int y = 0; y < 257; ++y)
+			for (int x = 0; x < 257; ++x) h[y * 257 + x] = 80.0f * sinf(x * 0.21f) * cosf(y * 0.17f) + (float)((x * 7 + y * 13) % 5);
+		std::vector<float> tex;
+		buildMapNormals(h.data(), 8.0f, true, true, tex);
+		const int x0 = 100, y0 = 40, n = 21; // patch corner and vertices per side
+		std::vector<DiagVert> patch(n * n);
+		for (int j = 0; j < n; ++j)
+			for (int i = 0; i < n; ++i) {
+				DiagVert& d = patch[j * n + i];
+				memset(&d, 0, sizeof(d));
+				d.x = (x0 + i) * 8.0f; d.y = (y0 + j) * 8.0f; d.z = h[(y0 + j) * 257 + x0 + i];
+			}
+		std::vector<uint16_t> idx;
+		for (int j = 0; j + 1 < n; ++j)
+			for (int i = 0; i + 1 < n; ++i) {
+				const uint16_t c[4] = { (uint16_t)(j * n + i), (uint16_t)(j * n + i + 1), (uint16_t)((j + 1) * n + i + 1),
+					(uint16_t)((j + 1) * n + i) };
+				const int s = (((x0 + i + y0 + j) & 1) == 0) ? 0 : 1;
+				idx.insert(idx.end(), { c[s], c[(s + 1) & 3], c[(s + 2) & 3], c[s], c[(s + 2) & 3], c[(s + 3) & 3] });
+			}
+		std::vector<float> acc;
+		computeSmoothNormalsIndexed(patch, idx, n * n, 8.0f, acc);
+		float worst = 0.0f;
+		for (int j = 1; j + 1 < n; ++j)
+			for (int i = 1; i + 1 < n; ++i) {
+				const DiagVert& d = patch[j * n + i];
+				const float* t = &tex[(size_t)(((y0 + j) << 8) | (x0 + i)) * 4];
+				worst = (std::max)(worst, (std::max)((std::max)(fabsf(t[0] - d.nx), fabsf(t[1] - d.ny)),
+					(std::max)(fabsf(t[2] - d.nz), fabsf(t[3] - d.occ))));
+			}
+		printf("Per-map normals: worst difference %.2g\n", worst);
+		check(worst < 1e-5f, "per-map normals match the per-frame mesh normals inside the visible mesh");
+		const float* edge = &tex[(size_t)((5 << 8) | 0) * 4]; // x = 0 also takes the squares at x = 255
+		check(fabsf(edge[0] * edge[0] + edge[1] * edge[1] + edge[2] * edge[2] - 1.0f) < 1e-4f && edge[2] > 0.0f,
+			"per-map normals wrap at the grid edge");
+	}
 }
 
 static void testOpenGL() {
