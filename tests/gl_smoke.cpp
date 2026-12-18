@@ -212,15 +212,15 @@ static void testLogic() {
 
 	// Level-0 triangle list: rotated squares, a triangle with an out-of-range vertex, a bad edge and a null square.
 	{
-		const TerrainEdge edges[4] = { {0, 1, 0xffff, 0}, {3, 2, 0xffff, 0}, {5, 9, 0xffff, 0}, {4, 6, 0xffff, 0} };
-		uint16_t sq[4][8] = {};
-		sq[0][0] = 0; sq[0][2] = 1;
-		sq[1][0] = 0; sq[1][2] = 1; sq[1][7] = 1; // flag byte 0x0e: rotate
-		sq[2][0] = 2; sq[2][2] = 3;               // vertex 9 is past vertCount 8: first triangle skipped
-		sq[3][0] = 7; sq[3][2] = 1;               // edge 7 does not exist
-		const uint16_t* list[5] = { sq[0], sq[1], sq[2], sq[3], nullptr };
+		const TerrainEdge l0Edges[4] = { {0, 1, 0xffff, 0}, {3, 2, 0xffff, 0}, {5, 9, 0xffff, 0}, {4, 6, 0xffff, 0} };
+		uint16_t l0Sq[4][8] = {};
+		l0Sq[0][0] = 0; l0Sq[0][2] = 1;
+		l0Sq[1][0] = 0; l0Sq[1][2] = 1; l0Sq[1][7] = 1; // flag byte 0x0e: rotate
+		l0Sq[2][0] = 2; l0Sq[2][2] = 3;               // vertex 9 is past vertCount 8: first triangle skipped
+		l0Sq[3][0] = 7; l0Sq[3][2] = 1;               // edge 7 does not exist
+		const uint16_t* list[5] = { l0Sq[0], l0Sq[1], l0Sq[2], l0Sq[3], nullptr };
 		std::vector<uint16_t> idx(1, 42);
-		emitLevel0ListIdx(list, 5, edges, 4, 8, idx);
+		emitLevel0ListIdx(list, 5, l0Edges, 4, 8, idx);
 		const std::vector<uint16_t> want = { 42, 0, 1, 2, 0, 2, 3, 1, 2, 3, 1, 3, 0, 5, 6, 4 };
 		check(idx == want, "level-0 triangle list matches, skips and appends as before");
 	}
@@ -1022,6 +1022,38 @@ static void testOpenGL() {
 		glMatrixMode(GL_PROJECTION);
 		glPopMatrix();
 		glMatrixMode(GL_MODELVIEW);
+	}
+
+	// Texture census: writes a known texture's pixels and restores unit 0's binding.
+	{
+		GLuint tex = 0, keep = 0;
+		glGenTextures(1, &tex);
+		glGenTextures(1, &keep);
+		const unsigned char rgba[16] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 10, 20, 30, 40 };
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+		glBindTexture(GL_TEXTURE_2D, keep);
+		char tmp[MAX_PATH];
+		GetTempPathA(MAX_PATH, tmp);
+		const std::string dir = std::string(tmp) + "tt_census_test";
+		const int n = dumpTextures(dir);
+		GLint bound = 0;
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		unsigned char got[18 + 16] = {};
+		FILE* f = NULL;
+		if (fopen_s(&f, (dir + "\\" + std::to_string(tex) + ".tga").c_str(), "rb") == 0 && f) {
+			fread(got, 1, sizeof(got), f);
+			fclose(f);
+		}
+		// TGA stores BGRA, bottom row first, as GL does.
+		const bool same = got[12] == 2 && got[14] == 2 && got[16] == 32 && got[18] == 0 && got[19] == 0 &&
+			got[20] == 255 && got[21] == 255 && got[18 + 8] == 255 && got[18 + 11] == 128 && got[18 + 12] == 30 &&
+			got[18 + 15] == 40;
+		check(n >= 1 && same && bound == (GLint)keep && glGetError() == GL_NO_ERROR,
+			"Texture census: pixels written as TGA, unit 0 binding restored, GL_NO_ERROR");
+		glDeleteTextures(1, &tex);
+		glDeleteTextures(1, &keep);
 	}
 
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged

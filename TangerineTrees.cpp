@@ -4654,6 +4654,102 @@ static double percentileOf(const std::vector<double>& sorted, double p) {
 	return sorted[i];
 }
 
+// ---------------------------------------------------------------------------------------
+// Texture census (read only): DumpTextures() writes every 2D texture the engine has loaded to <dir>\<name>.tga
+// with index.csv, at the next frame, so building textures can be matched to their names offline.
+static bool gDumpTexturesPending = false;
+
+static bool writeTgaRgba(const std::string& path, int w, int h, const unsigned char* rgba) {
+	FILE* f = NULL;
+	if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
+	const unsigned char hdr[18] = { 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		(unsigned char)(w & 255), (unsigned char)(w >> 8), (unsigned char)(h & 255), (unsigned char)(h >> 8), 32, 8 };
+	fwrite(hdr, 1, sizeof(hdr), f);
+	std::vector<unsigned char> row((size_t)w * 4);
+	for (int y = 0; y < h; ++y) { // GL rows start at the bottom, as TGA's default origin does
+		const unsigned char* s = rgba + (size_t)y * w * 4;
+		for (int x = 0; x < w; ++x) {
+			row[x * 4 + 0] = s[x * 4 + 2];
+			row[x * 4 + 1] = s[x * 4 + 1];
+			row[x * 4 + 2] = s[x * 4 + 0];
+			row[x * 4 + 3] = s[x * 4 + 3];
+		}
+		fwrite(row.data(), 1, row.size(), f);
+	}
+	return fclose(f) == 0;
+}
+
+// Names below 16384 only: the engine's own textures. Returns how many were written.
+static int dumpTextures(const std::string& dir) {
+	CreateDirectoryA(dir.c_str(), NULL);
+	FILE* idx = NULL;
+	if (fopen_s(&idx, (dir + "\\index.csv").c_str(), "w") != 0 || !idx) return 0;
+	fprintf(idx, "name,width,height,internalFormat,levels,fnv1a\n");
+	GLint active = GL_TEXTURE0, prevTex = 0, prevPackBuf = 0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+	if (glfn.hasPbo) {
+		glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuf);
+		if (prevPackBuf) glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	}
+	glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+	glPixelStorei(GL_PACK_ALIGNMENT, 4);
+	glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+	glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+	while (glGetError() != GL_NO_ERROR) {}
+	std::vector<unsigned char> px;
+	int written = 0;
+	for (GLuint name = 1; name < 16384; ++name) {
+		if (!glIsTexture(name)) continue;
+		glBindTexture(GL_TEXTURE_2D, name);
+		if (glGetError() != GL_NO_ERROR) continue; // another target
+		GLint w = 0, h = 0, fmt = 0;
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
+		if (w <= 0 || h <= 0 || w > 4096 || h > 4096) continue;
+		int levels = 1;
+		for (GLint lw = 0; levels < 16; ++levels) {
+			lw = 0;
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, levels, GL_TEXTURE_WIDTH, &lw);
+			if (lw <= 0) break;
+		}
+		px.resize((size_t)w * h * 4);
+		glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+		if (glGetError() != GL_NO_ERROR) continue;
+		uint32_t hash = 2166136261u;
+		for (unsigned char b : px) hash = (hash ^ b) * 16777619u;
+		char file[32];
+		snprintf(file, sizeof(file), "\\%u.tga", name);
+		if (!writeTgaRgba(dir + file, w, h, px.data())) continue;
+		fprintf(idx, "%u,%d,%d,0x%04x,%d,%08x\n", name, w, h, fmt, levels, hash);
+		++written;
+	}
+	glPopClientAttrib();
+	if (prevPackBuf) glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+	glfn.glActiveTexture((GLenum)active);
+	fclose(idx);
+	return written;
+}
+
+static const char* __cdecl cmdDumpTextures(void*, int, int, const char**) {
+	gDumpTexturesPending = true; // GL work waits for the next frame
+	return "True";
+}
+
+static void tickDumpTextures() {
+	if (!gDumpTexturesPending || !gGlReady || wglGetCurrentContext() != gLastContext) return;
+	gDumpTexturesPending = false;
+	const std::string dir = getPluginSubdir("TangerineTrees\\census");
+	CreateDirectoryA(getPluginSubdir("TangerineTrees").c_str(), NULL);
+	char buf[MAX_PATH + 64];
+	snprintf(buf, sizeof(buf), "%d textures to %s", dumpTextures(dir), dir.c_str());
+	print("TangerineTrees: census wrote %s", buf);
+}
+
 static void tickBench() {
 	if (!gBench.active || gBench.freq.QuadPart <= 0) return;
 	LARGE_INTEGER now;
@@ -5234,6 +5330,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::LoadPrefs", cmdLoadPrefs, 0);
 	addCommand(console, 0, "TangerineTrees::ResetPrefs", cmdResetPrefs, 0);
 	addCommand(console, 0, "TangerineTrees::Bench", cmdBench, 0);
+	addCommand(console, 0, "TangerineTrees::DumpTextures", cmdDumpTextures, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);
@@ -5314,6 +5411,7 @@ static void __stdcall onFrame() {
 	// Reap completed background decode workers even when disabled or outside a mission (H01).
 	pollAsyncDecodeJob();
 	tickBench();
+	tickDumpTextures();
 	gBackdrop = BackdropPending;
 }
 
