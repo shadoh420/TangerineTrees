@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.6.4 — Horizon Haze Bank + Structure Fog + Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
+// Features (v0.6.5 — In-game Terrain Menu + Horizon Haze Bank + Structure Fog + Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -76,7 +76,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.6.4";
+static const char* VERSION = "0.6.5";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
