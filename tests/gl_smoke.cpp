@@ -209,6 +209,21 @@ static void testLogic() {
 		check(fabsf(edge[0] * edge[0] + edge[1] * edge[1] + edge[2] * edge[2] - 1.0f) < 1e-4f && edge[2] > 0.0f,
 			"per-map normals wrap at the grid edge");
 	}
+
+	// Level-0 triangle list: rotated squares, a triangle with an out-of-range vertex, a bad edge and a null square.
+	{
+		const TerrainEdge l0Edges[4] = { {0, 1, 0xffff, 0}, {3, 2, 0xffff, 0}, {5, 9, 0xffff, 0}, {4, 6, 0xffff, 0} };
+		uint16_t l0Sq[4][8] = {};
+		l0Sq[0][0] = 0; l0Sq[0][2] = 1;
+		l0Sq[1][0] = 0; l0Sq[1][2] = 1; l0Sq[1][7] = 1; // flag byte 0x0e: rotate
+		l0Sq[2][0] = 2; l0Sq[2][2] = 3;               // vertex 9 is past vertCount 8: first triangle skipped
+		l0Sq[3][0] = 7; l0Sq[3][2] = 1;               // edge 7 does not exist
+		const uint16_t* list[5] = { l0Sq[0], l0Sq[1], l0Sq[2], l0Sq[3], nullptr };
+		std::vector<uint16_t> idx(1, 42);
+		emitLevel0ListIdx(list, 5, l0Edges, 4, 8, idx);
+		const std::vector<uint16_t> want = { 42, 0, 1, 2, 0, 2, 3, 1, 2, 3, 1, 3, 0, 5, 6, 4 };
+		check(idx == want, "level-0 triangle list matches, skips and appends as before");
+	}
 }
 
 static void testOpenGL() {
@@ -874,6 +889,59 @@ static void testOpenGL() {
 		QueryPerformanceCounter(&gLastSkyBlitTick);
 		check(!beginStructureFog(surf, st), "Structure fog: invalid haze range falls back to stock");
 
+		// Building relief: runs without a sky snapshot, leaves opaque (engine) textures exactly as fixed-function
+		// draws them, shades a swapped texture (alpha 254 = layer 0) and restores unit 7.
+		GLuint reliefTex = 0, keep7 = 0;
+		glGenTextures(1, &reliefTex);
+		glGenTextures(1, &keep7);
+		const unsigned char slope[4] = { 255, 255, 0, 0 }; // steepest slope towards the light: x1.5, no glow
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, slope);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		gBldReliefTex = reliefTex;
+		gLastSkyBlitTick.QuadPart -= gSkySnapFreq.QuadPart; // stale: relief alone must bind the program
+		auto drawRelief = [&]() {
+			fog[0] = 1000.0f; fog[1] = 2000.0f;
+			const bool ok = beginStructureFog(surf, st, true, true);
+			if (ok) { glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			return ok;
+		};
+		check(drawRelief() && maxDiff(ref) <= 1, "Building relief: engine textures (alpha 255) draw exactly as stock");
+		const unsigned char swapped[4] = { 200, 100, 60, 254 };
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, swapped);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		bool lit = drawRelief();
+		for (int c = 0; c < 3 && lit; ++c) lit = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(ref[(64 * 128 + 32) * 4 + c] * 1.5f)) <= 2;
+		GLint tex7 = -1;
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &tex7);
+		glfn.glActiveTexture((GLenum)active);
+		check(lit && active == GL_TEXTURE1 && (GLuint)tex7 == keep7 && glGetError() == GL_NO_ERROR,
+			"Building relief: swapped texture shaded x1.5 at full slope, unit 7 restored");
+		// Glow core, flat relief, no halo, under a dim blue-ish lightmap (64, 96, 128): the texel keeps the
+		// lightmap's colour at full brightness, base * (0.5, 0.75, 1.0), instead of base * lightmap.
+		const unsigned char core[4] = { 128, 128, 0, 255 }, dim[4] = { 64, 96, 128, 255 };
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, core);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, dim);
+		bool glows = drawRelief();
+		const float tint[3] = { 0.5f, 0.75f, 1.0f };
+		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
+		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
+		gBldReliefTex = 0;
+		glDeleteTextures(1, &reliefTex);
+		glDeleteTextures(1, &keep7);
+
 		glDisableClientState(GL_VERTEX_ARRAY);
 		glfn.glActiveTexture(GL_TEXTURE1);
 		glDisable(GL_TEXTURE_2D);
@@ -1007,6 +1075,165 @@ static void testOpenGL() {
 		glMatrixMode(GL_PROJECTION);
 		glPopMatrix();
 		glMatrixMode(GL_MODELVIEW);
+	}
+
+	// Texture census: writes a known texture's pixels and restores unit 0's binding.
+	{
+		GLuint tex = 0, keep = 0;
+		glGenTextures(1, &tex);
+		glGenTextures(1, &keep);
+		const unsigned char rgba[16] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 10, 20, 30, 40 };
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+		glBindTexture(GL_TEXTURE_2D, keep);
+		char tmp[MAX_PATH];
+		GetTempPathA(MAX_PATH, tmp);
+		const std::string dir = std::string(tmp) + "tt_census_test";
+		const int n = dumpTextures(dir);
+		GLint bound = 0;
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		unsigned char got[18 + 16] = {};
+		FILE* f = NULL;
+		if (fopen_s(&f, (dir + "\\" + std::to_string(tex) + ".tga").c_str(), "rb") == 0 && f) {
+			fread(got, 1, sizeof(got), f);
+			fclose(f);
+		}
+		// TGA stores BGRA, bottom row first, as GL does.
+		const bool same = got[12] == 2 && got[14] == 2 && got[16] == 32 && got[18] == 0 && got[19] == 0 &&
+			got[20] == 255 && got[21] == 255 && got[18 + 8] == 255 && got[18 + 11] == 128 && got[18 + 12] == 30 &&
+			got[18 + 15] == 40;
+		check(n >= 1 && same && bound == (GLint)keep && glGetError() == GL_NO_ERROR,
+			"Texture census: pixels written as TGA, unit 0 binding restored, GL_NO_ERROR");
+		glDeleteTextures(1, &tex);
+		glDeleteTextures(1, &keep);
+	}
+
+	// Building remaster: a fake engine texture cache holds an 8x8 "building" texture (4 levels) and a look-alike.
+	// The tick swaps only the building texture, colour-scaled to the engine's level 0; Mode 0 puts every level back
+	// byte for byte; after a cache flush (generation bump) the restore writes nothing.
+	{
+		check(ensureGLReady(), "Buildings: GL ready");
+		auto pattern = [](int x, int y, int c, int seed) {
+			return (unsigned char)(20 + ((x * 37 + y * 91 + c * 13 + seed * 57) % 100));
+		};
+		GLuint tex = 0, other = 0, keep = 0;
+		glGenTextures(1, &tex);
+		glGenTextures(1, &other);
+		glGenTextures(1, &keep);
+		std::vector<std::vector<unsigned char>> orig;
+		for (int level = 0, s = 8; s >= 1; ++level, s /= 2) {
+			orig.emplace_back((size_t)s * s * 4);
+			for (int y = 0; y < s; ++y)
+				for (int x = 0; x < s; ++x)
+					for (int c = 0; c < 4; ++c) orig.back()[((size_t)y * s + x) * 4 + c] = c == 3 ? 255 : pattern(x, y, c, level);
+		}
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
+			glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+		std::vector<unsigned char> look(8 * 8 * 4, 255);
+		for (int i = 0; i < 64; ++i)
+			for (int c = 0; c < 3; ++c) look[i * 4 + c] = pattern(i % 8, i / 8, c, 5) ^ (unsigned char)(i * 29);
+		glBindTexture(GL_TEXTURE_2D, other);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, look.data());
+		glBindTexture(GL_TEXTURE_2D, keep);
+		glfn.glActiveTexture(GL_TEXTURE2);
+
+		// Master: 32x32, each 4x4 block twice as bright as the original's pixel, so the colour fit halves it.
+		std::vector<unsigned char> mas(32 * 32 * 4);
+		for (int y = 0; y < 32; ++y)
+			for (int x = 0; x < 32; ++x)
+				for (int c = 0; c < 4; ++c)
+					mas[((size_t)y * 32 + x) * 4 + c] = c == 3 ? 255 : (unsigned char)(2 * orig[0][((size_t)(y / 4) * 8 + x / 4) * 4 + c]);
+		BldMaster m;
+		check(makeBuildingMaster("ext_test", orig[0].data(), 8, 8, mas.data(), 32, 32, m) && m.mips.size() == 6,
+			"Buildings: master built with a 32x32..1x1 mip chain");
+
+		char cache[0x20] = {};
+		GLuint names[2] = { other, tex };
+		*(int*)(cache + 0x08) = 2;
+		*(int*)(cache + 0x0c) = 2;
+		*(GLuint**)(cache + 0x18) = names;
+		static char surface[0x2e8] = {};
+		*(char**)(surface + 0x2e4) = cache;
+		volatile int generation = 7;
+		const int prevMode = gMode;
+		gTexGeneration = &generation;
+		gBldSupported = true;
+		gBldEnabled = true;
+		gBldLoaded = true;
+		gBldMasters.assign(1, m);
+		gBldSurface = surface;
+		gMode = 5;
+
+		auto levelOf = [](GLuint t, int level, int& w) {
+			glfn.glActiveTexture(GL_TEXTURE0);
+			GLint prev = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+			glBindTexture(GL_TEXTURE_2D, t);
+			w = 0;
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+			std::vector<unsigned char> px((size_t)(w > 0 ? w * w : 0) * 4);
+			if (w > 0) glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+			glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			return px;
+		};
+		auto unitsKept = [&]() {
+			GLint active = 0, bound = 0;
+			glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+			glfn.glActiveTexture((GLenum)active);
+			return active == GL_TEXTURE2 && bound == (GLint)keep;
+		};
+
+		tickBuildings();
+		int w = 0, wo = 0;
+		const std::vector<unsigned char> l2 = levelOf(tex, 2, w); // 8x8 level of the swapped 32x32
+		levelOf(other, 0, wo);
+		int maxDiff = 0;
+		for (size_t i = 0; i < l2.size() && w == 8; ++i) maxDiff = (std::max)(maxDiff, abs((int)l2[i] - (int)orig[0][i]));
+		levelOf(tex, 0, w);
+		check(gBldSwaps.size() == 1 && w == 32 && wo == 8 && maxDiff <= 1 && unitsKept() && glGetError() == GL_NO_ERROR,
+			"Buildings: only the matching texture swapped, colour-scaled to the engine's, units restored");
+
+		GLint minFilter = 0;
+		gMode = 0;
+		tickBuildings();
+		bool exact = true;
+		for (int level = 0; level < 4; ++level) exact = exact && levelOf(tex, level, w) == orig[level];
+		levelOf(tex, 4, w);
+		const int extra = w;
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
+		glBindTexture(GL_TEXTURE_2D, keep);
+		glfn.glActiveTexture(GL_TEXTURE2);
+		check(exact && extra == 0 && minFilter == GL_LINEAR_MIPMAP_NEAREST && gBldSwaps.empty() && unitsKept() &&
+			glGetError() == GL_NO_ERROR, "Buildings: Mode 0 restores every level byte for byte, the filter and the units");
+
+		gMode = 5;
+		tickBuildings();
+		const size_t swapped = gBldSwaps.size();
+		generation = 8; // the engine flushed its cache: these names are no longer ours
+		gMode = 0;
+		tickBuildings();
+		levelOf(tex, 0, w);
+		check(swapped == 1 && w == 32 && gBldSwaps.empty() && glGetError() == GL_NO_ERROR,
+			"Buildings: after a cache flush the restore writes nothing");
+
+		gMode = prevMode;
+		gBldSurface = NULL;
+		gBldSupported = false;
+		gBldMasters.clear();
+		gTexGeneration = (const volatile int*)0x006c7354;
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glDeleteTextures(1, &tex);
+		glDeleteTextures(1, &other);
+		glDeleteTextures(1, &keep);
 	}
 
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
