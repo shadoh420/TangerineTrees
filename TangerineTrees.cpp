@@ -217,6 +217,8 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_TEXTURE5                         0x84C5
 #define GL_TEXTURE6                         0x84C6
 #define GL_TEXTURE7                         0x84C7
+#define GL_TEXTURE8                         0x84C8
+#define GL_RGBA32F                          0x8814
 #define GL_ACTIVE_TEXTURE                   0x84E0
 #define GL_CLAMP_TO_EDGE                    0x812F
 #define GL_ARRAY_BUFFER                     0x8892
@@ -1165,6 +1167,45 @@ static inline float fastHorizLen(float dx, float dy, float minLen) {
 	return len > minLen ? len : minLen;
 }
 
+// One triangle's share of its corners' sums [face normal xyz, slopes to the other two corners, count].
+// a, b and c point at x, y, z.
+static inline void addTriangle(const float* a, const float* b, const float* c, float* p0, float* p1, float* p2,
+	float minLen) {
+	const float e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
+	const float e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
+	const float e3x = c[0] - b[0], e3y = c[1] - b[1], e3z = c[2] - b[2];
+	float fnx = e1y * e2z - e1z * e2y;
+	float fny = e1z * e2x - e1x * e2z;
+	float fnz = e1x * e2y - e1y * e2x;
+	if (fnz < 0.0f) { fnx = -fnx; fny = -fny; fnz = -fnz; }
+
+	const float sAB = e1z / fastHorizLen(e1x, e1y, minLen);
+	const float sAC = e2z / fastHorizLen(e2x, e2y, minLen);
+	const float sBC = e3z / fastHorizLen(e3x, e3y, minLen);
+
+	p0[0] += fnx; p0[1] += fny; p0[2] += fnz; p0[3] += sAB + sAC; p0[4] += 2.0f;
+	p1[0] += fnx; p1[1] += fny; p1[2] += fnz; p1[3] += -sAB + sBC; p1[4] += 2.0f;
+	p2[0] += fnx; p2[1] += fny; p2[2] += fnz; p2[3] += -sAC - sBC; p2[4] += 2.0f;
+}
+
+// Unit normal and concavity occlusion from one vertex's sums.
+static inline void finishVertex(const float* p, float* n, float* occOut) {
+	const float len2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+	if (len2 > 1e-10f) {
+		const float inv = 1.0f / sqrtf(len2);
+		n[0] = p[0] * inv; n[1] = p[1] * inv; n[2] = p[2] * inv;
+	} else {
+		n[0] = 0.0f; n[1] = 0.0f; n[2] = 1.0f;
+	}
+	float occ = 1.0f;
+	if (p[4] > 0.5f) {
+		occ = 1.0f - (p[3] / p[4]) * 0.45f;
+		if (occ < 0.78f) occ = 0.78f;
+		if (occ > 1.07f) occ = 1.07f;
+	}
+	*occOut = occ;
+}
+
 // Indexed smooth normal + concavity computation directly into unique-vertex buffer (zero scatter pass).
 static void computeSmoothNormalsIndexed(std::vector<DiagVert>& uVerts, const std::vector<uint16_t>& indices,
 	int vertCount, float squareSize, std::vector<float>& accum) {
@@ -1174,46 +1215,42 @@ static void computeSmoothNormalsIndexed(std::vector<DiagVert>& uVerts, const std
 	const size_t n = indices.size();
 	for (size_t i = 0; i + 2 < n; i += 3) {
 		const uint16_t i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
-		const DiagVert& a = uVerts[i0];
-		const DiagVert& b = uVerts[i1];
-		const DiagVert& c = uVerts[i2];
-		const float e1x = b.x - a.x, e1y = b.y - a.y, e1z = b.z - a.z;
-		const float e2x = c.x - a.x, e2y = c.y - a.y, e2z = c.z - a.z;
-		const float e3x = c.x - b.x, e3y = c.y - b.y, e3z = c.z - b.z;
-		float fnx = e1y * e2z - e1z * e2y;
-		float fny = e1z * e2x - e1x * e2z;
-		float fnz = e1x * e2y - e1y * e2x;
-		if (fnz < 0.0f) { fnx = -fnx; fny = -fny; fnz = -fnz; }
-
-		const float sAB = e1z / fastHorizLen(e1x, e1y, minLen);
-		const float sAC = e2z / fastHorizLen(e2x, e2y, minLen);
-		const float sBC = e3z / fastHorizLen(e3x, e3y, minLen);
-
-		float* p0 = &accum[(size_t)i0 * 5];
-		p0[0] += fnx; p0[1] += fny; p0[2] += fnz; p0[3] += sAB + sAC; p0[4] += 2.0f;
-		float* p1 = &accum[(size_t)i1 * 5];
-		p1[0] += fnx; p1[1] += fny; p1[2] += fnz; p1[3] += -sAB + sBC; p1[4] += 2.0f;
-		float* p2 = &accum[(size_t)i2 * 5];
-		p2[0] += fnx; p2[1] += fny; p2[2] += fnz; p2[3] += -sAC - sBC; p2[4] += 2.0f;
+		addTriangle(&uVerts[i0].x, &uVerts[i1].x, &uVerts[i2].x,
+			&accum[(size_t)i0 * 5], &accum[(size_t)i1 * 5], &accum[(size_t)i2 * 5], minLen);
 	}
 	for (int v = 0; v < vertCount; ++v) {
-		const float* p = &accum[(size_t)v * 5];
 		DiagVert& dst = uVerts[v];
-		const float len2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
-		if (len2 > 1e-10f) {
-			const float inv = 1.0f / sqrtf(len2);
-			dst.nx = p[0] * inv; dst.ny = p[1] * inv; dst.nz = p[2] * inv;
-		} else {
-			dst.nx = 0.0f; dst.ny = 0.0f; dst.nz = 1.0f;
-		}
-		float occ = 1.0f;
-		if (p[4] > 0.5f) {
-			occ = 1.0f - (p[3] / p[4]) * 0.45f;
-			if (occ < 0.78f) occ = 0.78f;
-			if (occ > 1.07f) occ = 1.07f;
-		}
-		dst.occ = occ;
+		finishVertex(&accum[(size_t)v * 5], &dst.nx, &dst.occ);
 	}
+}
+
+// The same normals and concavity for every grid point of the full-detail mesh, once per map, so the terrain pass
+// need not rebuild them each frame. Full-detail squares alternate their diagonal in a checkerboard
+// (TerrainBlock::buildGridMap). h: the block's 257x257 heights. out: 256x256 RGBA (normal, concavity); the grid
+// wraps at 256 like the lightmap.
+static void buildMapNormals(const float* h, float squareSize, bool yMajor, bool evenMain, std::vector<float>& out) {
+	std::vector<float> acc(256 * 256 * 5, 0.0f);
+	const float minLen = (std::max)(squareSize, 1.0f);
+	const int cx[4] = { 0, 1, 1, 0 }, cy[4] = { 0, 0, 1, 1 }; // corners anticlockwise
+	for (int y = 0; y < 256; ++y)
+		for (int x = 0; x < 256; ++x) {
+			// Diagonal from corner 0 to 2 when main, else 1 to 3.
+			const int s = ((((x + y) & 1) == 0) == evenMain) ? 0 : 1;
+			float p[4][3];
+			float* sum[4];
+			for (int i = 0; i < 4; ++i) {
+				const int gx = x + cx[i], gy = y + cy[i];
+				p[i][0] = (float)gx * squareSize;
+				p[i][1] = (float)gy * squareSize;
+				p[i][2] = yMajor ? h[gy * 257 + gx] : h[gx * 257 + gy];
+				sum[i] = &acc[(size_t)(((gy & 255) << 8) | (gx & 255)) * 5];
+			}
+			const int a = s, b = (s + 1) & 3, c = (s + 2) & 3, d = (s + 3) & 3;
+			addTriangle(p[a], p[b], p[c], sum[a], sum[b], sum[c], minLen);
+			addTriangle(p[a], p[c], p[d], sum[a], sum[c], sum[d], minLen);
+		}
+	out.resize(256 * 256 * 4);
+	for (int i = 0; i < 256 * 256; ++i) finishVertex(&acc[(size_t)i * 5], &out[(size_t)i * 4], &out[(size_t)i * 4 + 3]);
 }
 
 // Compute smooth area-weighted classic heightfield vertex normals AND scale-invariant macro
@@ -1314,6 +1351,9 @@ static const char* TERRAIN_VERT_SRC =
 "out vec3 vViewPos;\n"
 "out float vViewDist;\n"
 "out vec3 vBary;\n"
+"uniform sampler2D uMapNormals;\n"      // unit 8: 256x256 RGBA32F per-map normal (xyz) + concavity (w)
+"uniform int uHasMapNormals;\n"
+"uniform float uSquareSize;\n"
 "void main() {\n"
 "    vLocalPos = aPos;\n"
 "    vHaze = aHaze;\n"
@@ -1321,6 +1361,11 @@ static const char* TERRAIN_VERT_SRC =
 "    vSqLevel = aSqLevel;\n"
 "    vNormal = aNormal;\n"
 "    vOcc = aOcc;\n"
+"    if (uHasMapNormals != 0) {\n"
+"        vec4 nm = texelFetch(uMapNormals, ivec2(floor(aPos.xy / max(uSquareSize, 0.001) + 0.5)) & 255, 0);\n"
+"        vNormal = nm.xyz;\n"
+"        vOcc = nm.w;\n"
+"    }\n"
 "    vec3 viewPos = (gl_ModelViewMatrix * vec4(aPos, 1.0)).xyz;\n"
 "    vViewPos = viewPos;\n"
 "    vViewDist = length(viewPos);\n"
@@ -2002,6 +2047,7 @@ static const GLuint TEX_ID_NORMALS = 0x54540005u;
 static const GLuint TEX_ID_DETAIL  = 0x54540006u;
 static const GLuint TEX_ID_SKY     = 0x54540007u;
 static const GLuint TEX_ID_SCENE   = 0x54540008u;
+static const GLuint TEX_ID_MAPNORMALS = 0x54540009u;
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2104,6 +2150,8 @@ static GLint gLocPicmip = -1;
 static GLint gLocSaturation = -1;
 static GLint gLocShadowLift = -1;
 static GLint gLocMist = -1;
+static GLint gLocMapNormals = -1;
+static GLint gLocHasMapNormals = -1;
 static GLint gLocMistFade = -1;
 static GLint gLocSceneTex = -1;
 
@@ -2132,6 +2180,8 @@ static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
 static float gMistFade[2] = { 0.0f, 0.0f }; // world heights, one pair per map
 static uint64_t gMistEpoch = 0;       // gCacheEpoch gMistFade was computed for (0 = none)
+static uint64_t gMapNormalsEpoch = 0; // gCacheEpoch the per-map normals texture was built for (0 = none)
+static const void* gMapNormalsBlock = NULL;
 enum { BackdropPending, BackdropDone, BackdropUsed };
 static int gBackdrop = BackdropPending; // Pending at frame start, Done before the first building or terrain, Used after terrain
 static size_t gVboCapacityVerts = 0;
@@ -2259,6 +2309,8 @@ static void resetGLHandlesForNewContext() {
 	gSceneFbo = 0;
 	gSceneValid = false;
 	gMistDist = 0.0f;
+	gMapNormalsEpoch = 0;
+	gMapNormalsBlock = NULL;
 	gSkyPbo[0] = gSkyPbo[1] = 0;
 	gSkyPboPrimed[0] = gSkyPboPrimed[1] = false;
 	gSkyPboIdx = 0;
@@ -2303,6 +2355,7 @@ static void releaseGLResources() {
 			glfn.glDeleteFramebuffers(1, &gSceneFbo);
 			glDeleteTextures(1, &TEX_ID_SCENE);
 		}
+		if (gMapNormalsEpoch) glDeleteTextures(1, &TEX_ID_MAPNORMALS);
 		if (glfn.hasPbo && (gSkyPbo[0] || gSkyPbo[1])) glfn.glDeleteBuffers(2, gSkyPbo);
 	}
 	resetGLHandlesForNewContext();
@@ -2439,6 +2492,8 @@ static bool ensureGLReady() {
 	gLocSaturation = glfn.glGetUniformLocation(gTerrainProg, "uSaturation");
 	gLocShadowLift = glfn.glGetUniformLocation(gTerrainProg, "uShadowLift");
 	gLocMist = glfn.glGetUniformLocation(gTerrainProg, "uMist");
+	gLocMapNormals = glfn.glGetUniformLocation(gTerrainProg, "uMapNormals");
+	gLocHasMapNormals = glfn.glGetUniformLocation(gTerrainProg, "uHasMapNormals");
 	gLocMistFade = glfn.glGetUniformLocation(gTerrainProg, "uMistFade");
 	gLocSceneTex = glfn.glGetUniformLocation(gTerrainProg, "uSceneTex");
 
@@ -3559,6 +3614,27 @@ static void drawBackdrop(const char* camera) {
 	if (gSkyBlend > 0.001f && gHasSkyTex) drawMist();
 }
 
+// Heights are stored row by row (y major), and full-detail squares with x + y even take the (x,y)-(x+1,y+1) diagonal.
+static const bool kHeightsYMajor = true;
+static const bool kEvenSquaresMain = true;
+
+// Builds the per-map normals texture once per map (gCacheEpoch), on unit 0 inside the upload guard.
+static void uploadMapNormals(const void* block, int squareSize) {
+	gMapNormalsEpoch = gCacheEpoch;
+	gMapNormalsBlock = block;
+	const float* src = (const float*)((const char*)block + 0x18);
+	std::vector<float> h(src, src + 257 * 257);
+	for (float& v : h) if (!isfinite(v)) v = 0.0f;
+	std::vector<float> tex;
+	buildMapNormals(h.data(), (float)squareSize, kHeightsYMajor, kEvenSquaresMain, tex);
+	ScopedGlUploadState guard;
+	glfn.glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_MAPNORMALS);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 256, 256, 0, GL_RGBA, GL_FLOAT, tex.data());
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+}
+
 static void renderTerrainPass(void* renderImage, char* surface) {
 	if (!ensureGLReady()) return;
 
@@ -3601,6 +3677,9 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	const bool useIndexed = (gMode == 5 && gEdgeStrength <= 0.001f && vertCount <= 65535 && gEbo != 0);
 	const bool needSmoothNormals = (gMode == 5 &&
 		(gNormalStrength > 0.001f || gLightingStrength > 0.001f || gOcclusionStrength > 0.001f || gFacetStrength > 0.001f));
+	// The indexed path reads normals from the per-map texture instead of rebuilding them each frame.
+	if (useIndexed && (gMapNormalsEpoch != gCacheEpoch || gMapNormalsBlock != block)) uploadMapNormals(block, squareSize);
+	const bool mapNormals = useIndexed && gMapNormalsEpoch != 0;
 
 	gVerts.clear();
 	gVertIds.clear();
@@ -3658,7 +3737,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 				dv.nx = 0.0f; dv.ny = 0.0f; dv.nz = 1.0f;
 				dv.occ = 1.0f;
 			}
-			if (needSmoothNormals) {
+			if (needSmoothNormals && !mapNormals) {
 				computeSmoothNormalsIndexed(gVerts, gIndices, vertCount, (float)squareSize, gSmoothNormals);
 			}
 		}
@@ -3908,6 +3987,15 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 		if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler7); if (prevSampler7) glfn.glBindSampler(7, 0); }
 	}
 	glfn.glUniform1i(gLocSceneTex, gSceneValid ? 7 : 6);
+	GLint prevTex8 = 0, prevSampler8 = 0;
+	if (mapNormals) {
+		glfn.glActiveTexture(GL_TEXTURE8);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex8);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_MAPNORMALS);
+		if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler8); if (prevSampler8) glfn.glBindSampler(8, 0); }
+	}
+	if (gLocMapNormals >= 0) glfn.glUniform1i(gLocMapNormals, 8);
+	if (gLocHasMapNormals >= 0) glfn.glUniform1i(gLocHasMapNormals, mapNormals ? 1 : 0);
 
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
@@ -3934,6 +4022,12 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 		glfn.glActiveTexture(GL_TEXTURE7);
 		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex7);
 		if (prevSampler7) glfn.glBindSampler(7, (GLuint)prevSampler7);
+	}
+	if (mapNormals) {
+		glfn.glActiveTexture(GL_TEXTURE8);
+		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex8);
+		if (prevSampler8) glfn.glBindSampler(8, (GLuint)prevSampler8);
+		if (gLocHasMapNormals >= 0) glfn.glUniform1i(gLocHasMapNormals, 0); // drawMist reuses the program
 	}
 	prepareMist(block, tm[11], (gMode == 5 && gHasSkyTex) ? trsVisDist : 0.0f);
 
