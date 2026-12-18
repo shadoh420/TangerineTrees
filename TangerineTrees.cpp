@@ -2099,6 +2099,7 @@ static const char* STRUCT_FRAG_SRC =
 "uniform sampler2D uSkyTex;\n" // unit 6
 "uniform sampler2DArray uRelief;\n" // unit 7: building remaster relief, RG = height slope
 "uniform float uReliefStrength;\n" // 0 = off
+"uniform float uGlowStrength;\n"   // 0 = off; relief BA = glow halo, core
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
 "uniform vec2 uViewportOrigin;\n"
@@ -2111,13 +2112,25 @@ static const char* STRUCT_FRAG_SRC =
 "    vec4 base = texture(uBase, vBaseUv);\n"
 "    vec4 light = texture(uLight, vLightUv);\n"
 "    vec4 col = base * light;\n"
-"    // A swapped building texture carries alpha 254 - layer; the engine's own textures are opaque (255).\n"
-"    if (uReliefStrength > 0.0 && base.a < 254.5 / 255.0) {\n"
-"        vec2 g = texture(uRelief, vec3(vBaseUv, floor(254.5 - base.a * 255.0))).rg * 2.0 - 1.0;\n"
-"        // Zero-mean relief lit from the texture's top left, like its painted bevels; inside col, before fog.\n"
-"        col = vec4(col.rgb * clamp(1.0 + uReliefStrength * 0.7071 * (g.x + g.y), 0.5, 1.5), light.a);\n"
-"    }\n"
 "    float vis = clamp(vVis, 0.0, 1.0);\n"
+"    // A swapped building texture carries alpha 254 - layer; the engine's own textures are opaque (255).\n"
+"    if (uReliefStrength + uGlowStrength > 0.0 && base.a < 254.5 / 255.0) {\n"
+"        vec4 r = texture(uRelief, vec3(vBaseUv, floor(254.5 - base.a * 255.0)));\n"
+"        vec2 g = r.rg * 2.0 - 1.0;\n"
+"        // Glow core: the painted light at full brightness, keeping the lightmap's colour (white diffusers are\n"
+"        // tinted red or cyan by it); where the lightmap is nearly black, the light's own colour.\n"
+"        float lmax = max(light.r, max(light.g, light.b));\n"
+"        vec3 tint = mix(vec3(1.0), light.rgb / max(lmax, 0.02), smoothstep(0.02, 0.1, lmax));\n"
+"        vec3 lit = base.rgb * mix(light.rgb, tint, r.a * min(uGlowStrength, 1.0) * vis);\n"
+"        // Zero-mean relief lit from the texture's top left, like its painted bevels.\n"
+"        lit *= clamp(1.0 + uReliefStrength * 0.7071 * (g.x + g.y), 0.5, 1.5);\n"
+"        // Halo: the light's colour (its blurred texture, at full brightness) spills onto the texels around it,\n"
+"        // not onto the light itself, which is already at full brightness and would clip to white.\n"
+"        vec3 hue = textureLod(uBase, vBaseUv, 3.0).rgb * tint;\n"
+"        lit += hue / max(max(hue.r, max(hue.g, hue.b)), 0.02) * (r.b * (1.0 - r.a) * 0.5 * uGlowStrength * vis);\n"
+"        // Everything stays before the fog mix and fades with vis: no light reads clearer through haze.\n"
+"        col = vec4(lit, light.a);\n"
+"    }\n"
 "    // Starts at 80% fog (200 m of 300) so mid-range silhouettes keep their v0.6.2 contrast.\n"
 "    float w = smoothstep(0.80, 0.99, 1.0 - vis) * uSkyWeight;\n"
 "    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
@@ -2133,8 +2146,10 @@ static GLint gLocStructSkyWeight = -1;
 static GLint gLocStructVpOrigin = -1;
 static GLint gLocStructVpSize = -1;
 static GLint gLocStructReliefStrength = -1;
+static GLint gLocStructGlowStrength = -1;
 static GLuint gBldReliefTex = 0;   // TEX_ID_BLDRELIEF once uploaded
 static float gBldRelief = 1.0f;    // TangerineTrees::SetBuildingRelief
+static float gBldGlow = 1.0f;      // TangerineTrees::SetBuildingGlow
 
 static HGLRC gLastContext = NULL;
 static bool gGlReady = false;
@@ -2547,6 +2562,7 @@ static bool ensureGLReady() {
 		gLocStructVpOrigin = glfn.glGetUniformLocation(gStructProg, "uViewportOrigin");
 		gLocStructVpSize = glfn.glGetUniformLocation(gStructProg, "uViewportSize");
 		gLocStructReliefStrength = glfn.glGetUniformLocation(gStructProg, "uReliefStrength");
+		gLocStructGlowStrength = glfn.glGetUniformLocation(gStructProg, "uGlowStrength");
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		glfn.glUseProgram(gStructProg);
@@ -4133,7 +4149,7 @@ struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool reli
 // fogSync: the world haze sync is live, so fog may turn to sky. relief: a swapped building texture may be drawn; then
 // the program also runs without a sky snapshot, with fog left at the engine's own colour.
 static bool beginStructureFog(const char* surface, StructFogState& st, bool fogSync = true, bool relief = false) {
-	relief = relief && gBldReliefTex && gBldRelief > 0.0f;
+	relief = relief && gBldReliefTex && (gBldRelief > 0.0f || gBldGlow > 0.0f);
 	if (!gGlReady || !gStructProg || wglGetCurrentContext() != gLastContext) return false;
 	const float hazeDist = *(const float*)(surface + 0x28);
 	const float visDist = *(const float*)(surface + 0x2c);
@@ -4180,6 +4196,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glUniform3f(gLocStructHazeColor, haze[0], haze[1], haze[2]);
 	glfn.glUniform1f(gLocStructSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f); // same blend as the terrain's far layer
 	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
+	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
 	glfn.glUniform2f(gLocStructVpOrigin, (float)vp[0], (float)vp[1]);
 	glfn.glUniform2f(gLocStructVpSize, (float)vp[2], (float)vp[3]);
 	return true;
@@ -4221,6 +4238,7 @@ struct BldMaster {
 	std::vector<std::vector<uint8_t>> mips; // master mip chain, RGBA
 	std::vector<uint8_t> relief;            // BLD_RELIEF square, RGBA: RG = brightness slope, as height
 	int layer = -1;                         // its layer in TEX_ID_BLDRELIEF
+	bool glow = false;                      // relief BA hold a glow mask
 };
 static const int BLD_RELIEF = 512;
 struct BldSwap {
@@ -4279,6 +4297,25 @@ static void boxDownRgba(const uint8_t* src, int w, int fx, int fy, uint8_t* dst,
 			}
 }
 
+// Brightness of an RGBA image, resampled bilinearly (wrapping) to a BLD_RELIEF square.
+static void resampleLuma(const uint8_t* img, int w, int h, std::vector<float>& out) {
+	const int n = BLD_RELIEF;
+	out.resize((size_t)n * n);
+	for (int y = 0; y < n; ++y)
+		for (int x = 0; x < n; ++x) {
+			const float fx = (x + 0.5f) * w / n - 0.5f, fy = (y + 0.5f) * h / n - 0.5f;
+			const int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+			const float ax = fx - x0, ay = fy - y0;
+			float v = 0.0f;
+			for (int j = 0; j < 2; ++j)
+				for (int i = 0; i < 2; ++i) {
+					const uint8_t* p = img + ((size_t)((y0 + j + h) % h) * w + (x0 + i + w) % w) * 4;
+					v += (i ? ax : 1.0f - ax) * (j ? ay : 1.0f - ay) * (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]);
+				}
+			out[(size_t)y * n + x] = v;
+		}
+}
+
 static bool makeBuildingMaster(const std::string& name, const uint8_t* ref, int rw, int rh,
 	const uint8_t* mas, int mw, int mh, BldMaster& m) {
 	if (rw <= 0 || rh <= 0 || mw < rw || mh < rh || mw % rw || mh % rh || (mw & (mw - 1)) || (mh & (mh - 1)))
@@ -4299,20 +4336,8 @@ static bool makeBuildingMaster(const std::string& name, const uint8_t* ref, int 
 	// Relief: brightness read as height, resampled (wrapping) to a BLD_RELIEF square. RG holds its slope per master
 	// pixel, 128 + 127 * slope / 32: a painted bevel (about 8 levels a pixel) gives a quarter of full scale.
 	const int n = BLD_RELIEF;
-	std::vector<float> lum((size_t)n * n);
-	for (int y = 0; y < n; ++y)
-		for (int x = 0; x < n; ++x) {
-			const float fx = (x + 0.5f) * mw / n - 0.5f, fy = (y + 0.5f) * mh / n - 0.5f;
-			const int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
-			const float ax = fx - x0, ay = fy - y0;
-			float v = 0.0f;
-			for (int j = 0; j < 2; ++j)
-				for (int i = 0; i < 2; ++i) {
-					const uint8_t* p = mas + ((size_t)((y0 + j + mh) % mh) * mw + (x0 + i + mw) % mw) * 4;
-					v += (i ? ax : 1.0f - ax) * (j ? ay : 1.0f - ay) * (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]);
-				}
-			lum[(size_t)y * n + x] = v;
-		}
+	std::vector<float> lum;
+	resampleLuma(mas, mw, mh, lum);
 	m.relief.resize((size_t)n * n * 4);
 	for (int y = 0; y < n; ++y)
 		for (int x = 0; x < n; ++x) {
@@ -4321,10 +4346,40 @@ static bool makeBuildingMaster(const std::string& name, const uint8_t* ref, int 
 			uint8_t* o = &m.relief[((size_t)y * n + x) * 4];
 			o[0] = (uint8_t)lroundf(128.0f + 127.0f * (std::max)(-1.0f, (std::min)(1.0f, sx / 32.0f)));
 			o[1] = (uint8_t)lroundf(128.0f + 127.0f * (std::max)(-1.0f, (std::min)(1.0f, sy / 32.0f)));
-			o[2] = 128; // roughness, not yet used
-			o[3] = 0;   // glow, not yet used
+			o[2] = 0; // glow halo, from name_glow.png
+			o[3] = 0; // glow core
 		}
 	return true;
+}
+
+// name_glow.png (white where the painted light emits): A = the mask, B = a halo spread about 1/40 of the texture
+// around it. Both wrap like the texture.
+static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
+	const int n = BLD_RELIEF;
+	std::vector<float> core, a, b;
+	resampleLuma(mask, w, h, core);
+	a = core;
+	b.resize(a.size());
+	const int r = n / 40;
+	for (int pass = 0; pass < 6; ++pass) { // three box passes each way: close to a Gaussian
+		const bool rows = pass % 2 == 0;
+		for (int line = 0; line < n; ++line) {
+			float sum = 0.0f;
+			for (int k = -r; k <= r; ++k) sum += rows ? a[(size_t)line * n + (k + n) % n] : a[(size_t)((k + n) % n) * n + line];
+			for (int k = 0; k < n; ++k) {
+				(rows ? b[(size_t)line * n + k] : b[(size_t)k * n + line]) = sum / (2 * r + 1);
+				const int add = (k + r + 1) % n, sub = (k - r + n) % n;
+				sum += (rows ? a[(size_t)line * n + add] : a[(size_t)add * n + line]) -
+					(rows ? a[(size_t)line * n + sub] : a[(size_t)sub * n + line]);
+			}
+		}
+		a.swap(b);
+	}
+	for (size_t i = 0; i < core.size(); ++i) {
+		m.relief[i * 4 + 2] = (uint8_t)lroundf((std::min)(255.0f, a[i]));
+		m.relief[i * 4 + 3] = (uint8_t)lroundf((std::min)(255.0f, core[i]));
+	}
+	m.glow = true;
 }
 
 // One BLD_RELIEF layer per master in TEX_ID_BLDRELIEF, uploaded once after loading (and after a context loss).
@@ -4376,8 +4431,12 @@ static DWORD WINAPI buildingLoadWorker(LPVOID param) {
 			BldMaster m;
 			if (decodeImageRgbaWic(wic, job->dir + "\\" + file, ref) &&
 				decodeImageRgbaWic(wic, job->dir + "\\" + name + ".png", mas) &&
-				makeBuildingMaster(name, ref.rgba.data(), ref.w, ref.h, mas.rgba.data(), mas.w, mas.h, m))
+				makeBuildingMaster(name, ref.rgba.data(), ref.w, ref.h, mas.rgba.data(), mas.w, mas.h, m)) {
+				CachedImage glow;
+				if (decodeImageRgbaWic(wic, job->dir + "\\" + name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
+					addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
 				job->out.push_back(std::move(m));
+			}
 		} while (FindNextFileA(f, &fd));
 		FindClose(f);
 	}
@@ -5148,6 +5207,16 @@ static const char* __cdecl cmdSetBuildingRelief(void*, int, int argc, const char
 	return "True";
 }
 
+static const char* __cdecl cmdSetBuildingGlow(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
+	gBldGlow = v;
+	char text[32];
+	snprintf(text, sizeof(text), "%.2f", gBldGlow);
+	print("TangerineTrees: building glow = %s", text);
+	return "True";
+}
+
 static const char* __cdecl cmdDumpTextures(void*, int, int, const char**) {
 	gDumpTexturesPending = true; // GL work waits for the next frame
 	return "True";
@@ -5699,9 +5768,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gLastTrsHazeDist, gLastTrsVisDist, gStats.lastRenderMs);
 	print("%s", line);
 	snprintf(line, sizeof(line), "  Buildings: %s | masters=%d swapped=%d | engine names scanned=%d | "
-		"relief %.2f %s | interior draws stock=%u shader=%u",
+		"relief %.2f %s, glow %.2f on %d | interior draws stock=%u shader=%u",
 		!gBldSupported ? "unavailable" : gBldEnabled ? "on" : "off", (int)gBldMasters.size(), (int)gBldSwaps.size(),
 		gBldScanned, gBldRelief, gBldReliefTex ? "uploaded" : gBldReliefFailed ? "failed" : "pending",
+		gBldGlow, (int)std::count_if(gBldMasters.begin(), gBldMasters.end(), [](const BldMaster& m) { return m.glow; }),
 		gStructDraws[0], gStructDraws[1]);
 	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = 0;
@@ -5753,6 +5823,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::DumpTextures", cmdDumpTextures, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildings", cmdSetBuildings, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingRelief", cmdSetBuildingRelief, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildingGlow", cmdSetBuildingGlow, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);

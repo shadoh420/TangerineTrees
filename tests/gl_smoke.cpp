@@ -894,7 +894,7 @@ static void testOpenGL() {
 		GLuint reliefTex = 0, keep7 = 0;
 		glGenTextures(1, &reliefTex);
 		glGenTextures(1, &keep7);
-		const unsigned char slope[4] = { 255, 255, 128, 0 }; // steepest slope towards the light: x1.5
+		const unsigned char slope[4] = { 255, 255, 0, 0 }; // steepest slope towards the light: x1.5, no glow
 		glfn.glActiveTexture(GL_TEXTURE7);
 		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
 		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, slope);
@@ -925,6 +925,19 @@ static void testOpenGL() {
 		glfn.glActiveTexture((GLenum)active);
 		check(lit && active == GL_TEXTURE1 && (GLuint)tex7 == keep7 && glGetError() == GL_NO_ERROR,
 			"Building relief: swapped texture shaded x1.5 at full slope, unit 7 restored");
+		// Glow core, flat relief, no halo, under a dim blue-ish lightmap (64, 96, 128): the texel keeps the
+		// lightmap's colour at full brightness, base * (0.5, 0.75, 1.0), instead of base * lightmap.
+		const unsigned char core[4] = { 128, 128, 0, 255 }, dim[4] = { 64, 96, 128, 255 };
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, core);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, dim);
+		bool glows = drawRelief();
+		const float tint[3] = { 0.5f, 0.75f, 1.0f };
+		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
+		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
 		gBldReliefTex = 0;
 		glDeleteTextures(1, &reliefTex);
 		glDeleteTextures(1, &keep7);
