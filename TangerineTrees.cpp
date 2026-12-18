@@ -3679,7 +3679,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 		(gNormalStrength > 0.001f || gLightingStrength > 0.001f || gOcclusionStrength > 0.001f || gFacetStrength > 0.001f));
 	// The indexed path reads normals from the per-map texture instead of rebuilding them each frame.
 	if (useIndexed && (gMapNormalsEpoch != gCacheEpoch || gMapNormalsBlock != block)) uploadMapNormals(block, squareSize);
-	const bool mapNormals = useIndexed && gMapNormalsEpoch != 0;
+	const bool mapNormals = useIndexed && needSmoothNormals && gMapNormalsEpoch != 0; // else flat, as before
 
 	gVerts.clear();
 	gVertIds.clear();
