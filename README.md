@@ -142,3 +142,7 @@ Only custom overrides that differ from the chosen preset are written to the file
 - **Magenta** — `PackedEarth` (`fType 14`, friction `1.0`, grenade elasticity `0.90`)
 - **Cyan** — `Concrete` (`fType 1`, friction `1.3`, grenade elasticity `0.80`)
 - Diagonal striping flags corner-transition tiles (`lCCFF`, `lNNFF`, `lCFFF`, etc.).
+
+## License
+
+MIT, see [`LICENSE`](LICENSE). Copyright (c) 2026 shadohT1. This covers the source, the tools and everything under `assets/`, including the textures.
