@@ -3517,13 +3517,25 @@ static void drawMist() {
 	glfn.glUniform1i(gLocMist, 1);
 	glfn.glUniform2f(gLocMistFade, gMistFade[0] - camZ, gMistFade[1] - camZ);
 	glfn.glUniform1i(gLocSceneTex, 6);
+	// Sines and cosines once, not four per vertex: they were half the bank's CPU time.
+	static float cosA[48], sinA[48];
+	if (sinA[12] == 0.0f)
+		for (int i = 0; i < 48; ++i) {
+			const float a = 6.2831853f * (float)i / 48.0f;
+			cosA[i] = cosf(a);
+			sinA[i] = sinf(a);
+		}
+	float cosE[13], sinE[13];
+	for (int k = 0; k <= 12; ++k) {
+		const float e = from + (to - from) * (float)k / 12.0f;
+		cosE[k] = cosf(e);
+		sinE[k] = sinf(e);
+	}
 	for (int j = 0; j < 12; ++j) {
 		glBegin(GL_QUAD_STRIP);
 		for (int i = 0; i <= 48; ++i)
-			for (int k = j; k <= j + 1; ++k) {
-				const float a = 6.2831853f * (float)(i % 48) / 48.0f, e = from + (to - from) * (float)k / 12.0f;
-				glVertex3f(camX + cosf(a) * cosf(e) * r, camY + sinf(a) * cosf(e) * r, camZ + sinf(e) * r);
-			}
+			for (int k = j; k <= j + 1; ++k)
+				glVertex3f(camX + cosA[i % 48] * cosE[k] * r, camY + sinA[i % 48] * cosE[k] * r, camZ + sinE[k] * r);
 		glEnd();
 	}
 	glfn.glUniform1i(gLocMist, 0);
