@@ -4064,6 +4064,31 @@ static void uploadMapNormals(const void* block, int squareSize) {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 }
 
+// Terrain depth bias (TangerineTrees::SetTerrainDepthBias): where a building's floor lies in the ground's plane, as at
+// the Raindance bridge's ends, stock Tribes lets the two fight for each pixel and they flicker. Remaster mode pushes
+// the engine's terrain draw back by this many depth units so the building wins; the terrain pass, which colours that
+// depth, follows it. The engine never sets a polygon offset of its own (its GFX depth-bias method has no caller).
+static float gTerrainDepthBias = 4.0f;
+static float gTerrainBiasNow = 0.0f; // applied to this frame's engine terrain
+struct TerrainBias { bool on; GLboolean wasOn; GLfloat factor, units; };
+
+static void beginTerrainBias(TerrainBias& b, bool wanted) {
+	b.on = wanted && gTerrainDepthBias > 0.0f;
+	gTerrainBiasNow = b.on ? gTerrainDepthBias : 0.0f;
+	if (!b.on) return;
+	b.wasOn = glIsEnabled(GL_POLYGON_OFFSET_FILL);
+	glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &b.factor);
+	glGetFloatv(GL_POLYGON_OFFSET_UNITS, &b.units);
+	glEnable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(0.0f, gTerrainDepthBias);
+}
+
+static void endTerrainBias(const TerrainBias& b) {
+	if (!b.on) return;
+	if (!b.wasOn) glDisable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(b.factor, b.units);
+}
+
 static void renderTerrainPass(void* renderImage, char* surface) {
 	if (!ensureGLReady()) return;
 
@@ -4305,8 +4330,9 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	glDepthFunc(GL_LEQUAL);
 	glDepthMask(GL_FALSE);
 	glEnable(GL_POLYGON_OFFSET_FILL);
-	// Constant bias only: a slope factor pulls steep far slopes forward over the near crest's outline.
-	glPolygonOffset(0.0f, -1.0f);
+	// Constant bias only: a slope factor pulls steep far slopes forward over the near crest's outline. One unit in
+	// front of the engine's terrain depth, wherever the terrain depth bias put it.
+	glPolygonOffset(0.0f, gTerrainBiasNow - 1.0f);
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_STENCIL_TEST);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -5478,7 +5504,10 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 		}
 	}
 
+	TerrainBias bias;
+	beginTerrainBias(bias, gMode == 5 && rc && self);
 	((TerrainRenderFn)gOrigTerrainRender)(self, rc);
+	endTerrainBias(bias);
 
 	if ((gMode == 0 && !gDumpRequested) || !rc || !self) return;
 
@@ -5766,6 +5795,14 @@ static const char* __cdecl cmdSetFxaa(void*, int, int argc, const char** argv) {
 	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
 	gFxaa = v != 0;
 	print("TangerineTrees: FXAA = %s", gFxaa ? "on" : "off");
+	return "True";
+}
+
+static const char* __cdecl cmdSetTerrainDepthBias(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1024.0f) return "False";
+	gTerrainDepthBias = v;
+	print("TangerineTrees: terrain depth bias = %s units", std::to_string((int)lroundf(v)).c_str());
 	return "True";
 }
 
@@ -6230,6 +6267,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
 	else if (key == "fxaa") v = gFxaa ? 1.0f : 0.0f;
 	else if (key == "antitile") v = gAntiTile ? 1.0f : 0.0f;
+	else if (key == "terraindepthbias") v = gTerrainDepthBias;
 	else if (key == "facets") v = gFacetStrength;
 	else if (key == "polygrid") v = gPolyGridStrength;
 	else if (key == "picmip") v = gPicmip;
@@ -6282,6 +6320,7 @@ static void resetToDefaults() {
 	gMist = true;
 	gFxaa = true;
 	gAntiTile = true;
+	gTerrainDepthBias = 4.0f;
 	gShowGrid = true;
 	gSkyClamp = false;
 	gSunDir[0] = -0.6124f;
@@ -6361,6 +6400,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 
 	if (tryFloat("aniso", gAniso, 1.0f, 16.0f)) gAnisoDirty = true;
 	tryFloat("detail", gDetailStrength, 0.0f, 2.0f);
+	tryFloat("terraindepthbias", gTerrainDepthBias, 0.0f, 1024.0f);
 	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
@@ -6466,6 +6506,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
+	if (fabsf(gTerrainDepthBias - 4.0f) > 1e-3f) fprintf(fp, "TerrainDepthBias=%g\n", gTerrainDepthBias);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
@@ -6610,6 +6651,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetMist", cmdSetMist, 0);
 	addCommand(console, 0, "TangerineTrees::SetFxaa", cmdSetFxaa, 0);
 	addCommand(console, 0, "TangerineTrees::SetAntiTile", cmdSetAntiTile, 0);
+	addCommand(console, 0, "TangerineTrees::SetTerrainDepthBias", cmdSetTerrainDepthBias, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);

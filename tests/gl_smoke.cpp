@@ -1530,6 +1530,31 @@ static void testOpenGL() {
 		glDeleteTextures(1, &sentinel);
 	}
 
+	// Terrain depth bias: pushes the engine's terrain back around its draw and restores the polygon offset after;
+	// not wanted (any mode but Remaster), it changes nothing.
+	{
+		glDisable(GL_POLYGON_OFFSET_FILL);
+		glPolygonOffset(0.5f, 2.0f);
+		TerrainBias b;
+		beginTerrainBias(b, true);
+		GLfloat factor = -1, units = -1;
+		glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor);
+		glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
+		const bool applied = glIsEnabled(GL_POLYGON_OFFSET_FILL) && factor == 0.0f && units == gTerrainDepthBias &&
+			gTerrainBiasNow == gTerrainDepthBias && gTerrainDepthBias > 0.0f;
+		endTerrainBias(b);
+		glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor);
+		glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
+		const bool restored = !glIsEnabled(GL_POLYGON_OFFSET_FILL) && factor == 0.5f && units == 2.0f;
+		beginTerrainBias(b, false);
+		glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
+		const bool idle = !glIsEnabled(GL_POLYGON_OFFSET_FILL) && units == 2.0f && gTerrainBiasNow == 0.0f;
+		endTerrainBias(b);
+		glPolygonOffset(0.0f, 0.0f);
+		check(applied && restored && idle && glGetError() == GL_NO_ERROR,
+			"Terrain depth bias: engine terrain pushed back, polygon offset restored, nothing outside Remaster");
+	}
+
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
 	{
 		GLuint oldProg = gTerrainProg;
