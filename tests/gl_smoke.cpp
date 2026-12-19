@@ -965,39 +965,49 @@ static void testOpenGL() {
 			const bool off = drawRelief() && maxDiff(plain) == 0;
 			gAntiTile = true;
 			// Plain stone (blend path) at Tribes-sized world and texture coordinates, the camera moved 1/2000 of a
-			// unit: no patch may move. The first port took its scale from rounding-prone derivatives and flickered.
-			// An oblique wall in a narrow perspective view (as 2500 px across a 90 degree view would show it).
-			const float bigVerts[4][4] = { { 960, 1180, 270, 9 }, { 1040, 1180, 230, 9 }, { 1040, 1220, 230, 9 }, { 960, 1220, 270, 9 } };
-			const float bigUvs[4][2] = { { 300, 40 }, { 316, 40 }, { 316, 48 }, { 300, 48 } }, blend[4] = { 0, 0, 0, 1 };
+			// unit: no patch may move. Narrow perspective views, as about 2000 px across a 90 degree view would show
+			// them: an oblique wall (the first port scaled its noise by rounding-prone derivatives and flickered all
+			// over) and a floor seen almost edge-on (scaling the noise by octaves still flickered there).
+			const float blend[4] = { 0, 0, 0, 1 };
 			memcpy(gAtInfo, blend, sizeof(blend));
 			glfn.glActiveTexture(GL_TEXTURE0);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 			glfn.glActiveTexture(GL_TEXTURE1);
-			glVertexPointer(3, GL_FLOAT, 16, bigVerts);
-			glTexCoordPointer(2, GL_FLOAT, 0, bigUvs);
-			glMatrixMode(GL_PROJECTION);
-			glPushMatrix();
-			glLoadIdentity();
-			glFrustum(-0.05, 0.05, -0.05, 0.05, 1.0, 5000.0);
-			glMatrixMode(GL_MODELVIEW);
-			glPushMatrix();
-			glLoadIdentity();
-			glTranslatef(-1000.3f, -1200.7f, -330.2f);
-			drawRelief();
-			memcpy(plain, px, sizeof(plain));
-			glLoadIdentity();
-			glTranslatef(-1000.3005f, -1200.7f, -330.2f);
-			drawRelief();
-			glPopMatrix();
-			glMatrixMode(GL_PROJECTION);
-			glPopMatrix();
-			glMatrixMode(GL_MODELVIEW);
-			int jumps = 0;
-			for (int i = 0; i < 128 * 128; ++i)
-				for (int c = 0; c < 3; ++c)
-					if (abs((int)px[i * 4 + c] - (int)plain[i * 4 + c]) > 24) { ++jumps; break; }
-			printf("  anti-tiling flicker: %d of %d pixels jump\n", jumps, 128 * 128);
+			auto flicker = [&](const float (*v)[4], const float (*uv)[2], float tilt, float camY, float camZ) {
+				glVertexPointer(3, GL_FLOAT, 16, v);
+				glTexCoordPointer(2, GL_FLOAT, 0, uv);
+				glMatrixMode(GL_PROJECTION);
+				glPushMatrix();
+				glLoadIdentity();
+				glFrustum(-0.067, 0.067, -0.067, 0.067, 1.0, 5000.0);
+				glMatrixMode(GL_MODELVIEW);
+				glPushMatrix();
+				for (int k = 0; k < 2; ++k) {
+					glLoadIdentity();
+					glRotatef(tilt, 1, 0, 0);
+					glTranslatef(k ? -1000.3005f : -1000.3f, -camY, -camZ);
+					drawRelief();
+					if (!k) memcpy(plain, px, sizeof(plain));
+				}
+				glPopMatrix();
+				glMatrixMode(GL_PROJECTION);
+				glPopMatrix();
+				glMatrixMode(GL_MODELVIEW);
+				int n = 0;
+				for (int i = 0; i < 128 * 128; ++i)
+					for (int c = 0; c < 3; ++c)
+						if (abs((int)px[i * 4 + c] - (int)plain[i * 4 + c]) > 24) { ++n; break; }
+				return n;
+			};
+			const float wallVerts[4][4] = { { 960, 1180, 270, 9 }, { 1040, 1180, 230, 9 }, { 1040, 1220, 230, 9 }, { 960, 1220, 270, 9 } };
+			const float wallUvs[4][2] = { { 300, 40 }, { 316, 40 }, { 316, 48 }, { 300, 48 } };
+			const float floorVerts[4][4] = { { 900, 1190, 300, 9 }, { 1100, 1190, 300, 9 }, { 1100, 1700, 300, 9 }, { 900, 1700, 300, 9 } };
+			const float floorUvs[4][2] = { { 1500, 800 }, { 1550, 800 }, { 1550, 927.5f }, { 1500, 927.5f } };
+			const int wallJumps = flicker(wallVerts, wallUvs, 0.0f, 1200.7f, 330.2f);
+			const int floorJumps = flicker(floorVerts, floorUvs, -75.0f, 1185.7f, 302.2f);
+			const int jumps = wallJumps + floorJumps;
+			printf("  anti-tiling flicker: wall %d, edge-on floor %d of %d pixels jump\n", wallJumps, floorJumps, 128 * 128);
 			glVertexPointer(3, GL_FLOAT, 16, verts);
 			gAtCount = 0;
 			glDisableClientState(GL_TEXTURE_COORD_ARRAY);

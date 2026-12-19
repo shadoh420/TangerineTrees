@@ -2176,6 +2176,29 @@ static const char* STRUCT_FRAG_SRC =
 "    r.rg = transpose(m) * (r.rg * 2.0 - 1.0) * 0.5 + 0.5;\n"
 "    return r;\n"
 "}\n"
+// Plain stone at one noise octave (cells 2^-oc world units): two samples shifted, along the axes that are not locked,
+// by a slow noise over the building's own position, blended where the noise steps.
+"void atBlend(int e, float oc, float layer, vec2 dx, vec2 dy, out vec3 col, out vec4 rel) {\n"
+"    vec2 lock = uAtInfo[e].zw, free = 1.0 - lock;\n"
+"    bool turn = lock.x + lock.y < 0.5;\n" // stone that may move any way may also turn
+"    vec3 p = vLocal + uAtSeed * vec3(5.0, 11.0, 3.0);\n"
+"    float l = atNoise(p * exp2(oc) + 31.0 * oc) * 8.0, ia = floor(l), f = fract(l);\n"
+"    vec4 s[2], r[2];\n"
+"    for (int i = 0; i < 2; i++) {\n"
+"        float n = ia + float(i);\n"
+"        mat2 m = turn ? atAllowedTurn(atHash(vec2(n, 91.0)), uint(uAtKey[e].y)) : mat2(1, 0, 0, 1);\n"
+"        vec2 uv = m * vBaseUv + sin(vec2(3.0, 7.0) * n) * free;\n"
+"        s[i] = textureGrad(uBase, uv, m * dx, m * dy);\n"
+"        r[i] = atRelief(uv, layer, m, dx, dy);\n"
+"    }\n"
+"    vec3 d = s[0].rgb - s[1].rgb;\n"
+"    float w = smoothstep(0.35, 0.65, f - 0.1 * (d.r + d.g + d.b));\n"
+// A blend of two unrelated samples is flatter than either: rescale its difference from the mean colour.
+"    vec3 mean = textureLod(uBase, vBaseUv, 16.0).rgb;\n"
+"    float gain = turn ? inversesqrt(w * w + (1.0 - w) * (1.0 - w)) : 1.0;\n"
+"    col = clamp(mean + (mix(s[0].rgb, s[1].rgb, w) - mean) * gain, 0.0, 1.0);\n"
+"    rel = mix(r[0], r[1], w);\n"
+"}\n"
 // A panel (frame > 0) keeps the original across its frame band; inside, each repeat shows the texture turned or
 // mirrored. A texture locked both ways turns each repeat only where its lines stay (turns). A plain texture blends
 // two samples shifted by a slow noise over world position, along the axes that are not locked.
@@ -2193,35 +2216,24 @@ static const char* STRUCT_FRAG_SRC =
 "        vec2 uv = cell + 0.5 + m * (f - 0.5);\n"
 "        vec2 edge = min(f, 1.0 - f) / max(frame, 1e-6);\n"
 "        float t = frame.x > 0.0 ? smoothstep(1.0, 1.6, min(edge.x, edge.y)) : 1.0;\n"
+// Repeats under a few pixels (far off, or seen edge-on) would sparkle as each pixel picks a different one's turn;
+// that small, the turns cannot be seen anyway.
+"        t *= 1.0 - smoothstep(0.25, 0.5, max(length(dx), length(dy)));\n"
 "        base.rgb = mix(base.rgb, textureGrad(uBase, uv, m * dx, m * dy).rgb, t);\n"
 "        rel = mix(rel, atRelief(uv, layer, m, dx, dy), t);\n"
 "        return;\n"
 "    }\n"
-"    vec2 free = 1.0 - lock;\n"
 "    float tiles = sqrt(abs(dx.x * dy.y - dx.y * dy.x) / max(length(cross(wx, wy)), 1e-12));\n" // tiles per world unit
-// Patches about half a tile across. The scale comes from screen derivatives, which carry rounding errors of a few
-// tenths of a percent at Tribes' texture coordinates: used directly it moved patches every frame. Blending the two
-// whole octaves around it makes an error that small move nothing visible.
-"    float o = log2(tiles * 1.4), oc = floor(o);\n"
-"    vec3 p = vLocal + uAtSeed * vec3(5.0, 11.0, 3.0);\n"
-"    float n = mix(atNoise(p * exp2(oc) + 31.0 * oc), atNoise(p * exp2(oc + 1.0) + 31.0 * (oc + 1.0)), o - oc);\n"
-"    float l = n * 8.0, ia = floor(l), f = fract(l);\n"
-"    bool turn = lock.x + lock.y < 0.5;\n"
-"    vec4 s[2], r[2];\n"
-"    for (int i = 0; i < 2; i++) {\n"
-"        float n = ia + float(i);\n"
-"        mat2 m = turn ? atAllowedTurn(atHash(vec2(n, 91.0)), turns) : mat2(1, 0, 0, 1);\n"
-"        vec2 uv = m * vBaseUv + sin(vec2(3.0, 7.0) * n) * free;\n"
-"        s[i] = textureGrad(uBase, uv, m * dx, m * dy);\n"
-"        r[i] = atRelief(uv, layer, m, dx, dy);\n"
-"    }\n"
-"    vec3 d = s[0].rgb - s[1].rgb;\n"
-"    float w = smoothstep(0.35, 0.65, f - 0.1 * (d.r + d.g + d.b));\n"
-// A blend of two unrelated samples is flatter than either: rescale its difference from the mean colour.
-"    vec3 mean = textureLod(uBase, vBaseUv, 16.0).rgb;\n"
-"    float gain = turn ? inversesqrt(w * w + (1.0 - w) * (1.0 - w)) : 1.0;\n"
-"    base.rgb = clamp(mean + (mix(s[0].rgb, s[1].rgb, w) - mean) * gain, 0.0, 1.0);\n"
-"    rel = mix(r[0], r[1], w);\n"
+// Patches about half a tile across, never smaller than 16 pixels along the pixel's longest footprint (far off or
+// edge-on they grow instead of shimmering). The scale comes from screen derivatives, which carry rounding errors at
+// Tribes' texture coordinates, so it only weights the finished results of the two whole octaves around it: an error
+// there moves colours by as little, where scaling the noise by it moved whole patches every frame.
+"    float o = min(log2(tiles * 1.4), -log2(16.0 * max(max(length(wx), length(wy)), 1e-6))), oc = floor(o);\n"
+"    vec3 c0, c1; vec4 r0, r1;\n"
+"    atBlend(e, oc, layer, dx, dy, c0, r0);\n"
+"    atBlend(e, oc + 1.0, layer, dx, dy, c1, r1);\n"
+"    base.rgb = mix(c0, c1, o - oc);\n"
+"    rel = mix(r0, r1, o - oc);\n"
 "}\n"
 "void main() {\n"
 "    vec4 base = texture(uBase, vBaseUv);\n"
