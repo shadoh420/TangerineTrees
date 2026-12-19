@@ -130,6 +130,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetSaturation(0..2);` | Terrain albedo saturation (`1.0` = normal, `0.52` in `picmip`, `0.0` = monochrome) |
 | `TangerineTrees::SetShadowLift(0..1);` | Shadow lift & gentle matte terrain fade for high-contrast player/projectile visibility (`0.0` = stock, `0.45` in `picmip`) |
 | `TangerineTrees::SetBuildingDetail(1..64);` | Keeps each building detail level to `k` times its stock range, so a base's lighting does not flip as you move or turn near it (`1` = stock, default `6`) |
+| `TangerineTrees::SetBuildingDebug(0\|1);` | Debug view: remastered building textures tinted green, the original ones magenta (default `0`) |
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |

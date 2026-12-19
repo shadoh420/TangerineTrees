@@ -2107,6 +2107,7 @@ static const char* STRUCT_FRAG_SRC =
 "uniform sampler2DArray uRelief;\n" // unit 7: building remaster relief, RG = height slope
 "uniform float uReliefStrength;\n" // 0 = off
 "uniform float uGlowStrength;\n"   // 0 = off; relief BA = glow halo, core
+"uniform float uBldDebug;\n"       // 1: swapped textures tinted green, the engine's own magenta
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
 "uniform vec2 uViewportOrigin;\n"
@@ -2143,6 +2144,8 @@ static const char* STRUCT_FRAG_SRC =
 "    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
 "    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
 "    fragColor = vec4(mix(mix(uHazeColor, sky, w), col.rgb, vis), col.a);\n"
+"    if (uBldDebug > 0.5)\n"
+"        fragColor.rgb = mix(fragColor.rgb, base.a < 254.5 / 255.0 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0), 0.4);\n"
 "}\n";
 
 static GLuint gStructProg = 0;
@@ -2154,6 +2157,8 @@ static GLint gLocStructVpOrigin = -1;
 static GLint gLocStructVpSize = -1;
 static GLint gLocStructReliefStrength = -1;
 static GLint gLocStructGlowStrength = -1;
+static GLint gLocStructBldDebug = -1;
+static bool gBldDebug = false;     // TangerineTrees::SetBuildingDebug
 static GLuint gBldReliefTex = 0;   // TEX_ID_BLDRELIEF once uploaded
 static float gBldRelief = 1.0f;    // TangerineTrees::SetBuildingRelief
 static float gBldGlow = 1.0f;      // TangerineTrees::SetBuildingGlow
@@ -2572,6 +2577,7 @@ static bool ensureGLReady() {
 		gLocStructVpSize = glfn.glGetUniformLocation(gStructProg, "uViewportSize");
 		gLocStructReliefStrength = glfn.glGetUniformLocation(gStructProg, "uReliefStrength");
 		gLocStructGlowStrength = glfn.glGetUniformLocation(gStructProg, "uGlowStrength");
+		gLocStructBldDebug = glfn.glGetUniformLocation(gStructProg, "uBldDebug");
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		glfn.glUseProgram(gStructProg);
@@ -4206,6 +4212,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glUniform1f(gLocStructSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f); // same blend as the terrain's far layer
 	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
 	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
+	glfn.glUniform1f(gLocStructBldDebug, gBldDebug ? 1.0f : 0.0f);
 	glfn.glUniform2f(gLocStructVpOrigin, (float)vp[0], (float)vp[1]);
 	glfn.glUniform2f(gLocStructVpSize, (float)vp[2], (float)vp[3]);
 	return true;
@@ -5469,6 +5476,15 @@ static const char* __cdecl cmdSetBuildingGlow(void*, int, int argc, const char**
 	return "True";
 }
 
+// Debug view: swapped building textures tinted green, the engine's own magenta (a swap without a relief layer
+// also shows magenta). Only interior draws that run the structure shader are tinted.
+static const char* __cdecl cmdSetBuildingDebug(void*, int, int argc, const char** argv) {
+	if (argc < 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
+	gBldDebug = argv[1][0] == '1';
+	print("TangerineTrees: building debug view %s", gBldDebug ? "on" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdSetBuildingDetail(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 1.0f || v > 64.0f) return "False";
@@ -6101,6 +6117,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildings", cmdSetBuildings, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingRelief", cmdSetBuildingRelief, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingGlow", cmdSetBuildingGlow, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildingDebug", cmdSetBuildingDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
