@@ -124,7 +124,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetWorldHaze(0\|1);` | Sync Tribes' global world/building fog color with live sky haze (default `1`) |
 | `TangerineTrees::SetMist(0\|1);` | Haze bank at the map's own visible distance, so far hills emerge from haze instead of open sky. Shows no terrain past that distance (default `1`) |
 | `TangerineTrees::SetFxaa(0\|1);` | FXAA: smooths jagged polygon edges of the 3D view; the HUD stays sharp (default `1`) |
-| `TangerineTrees::SetTerrainDepthBias(0..1024);` | Pushes the terrain's depth back this many depth units so building floors that lie in the ground's plane stop flickering against it, as at the Raindance bridge's ends (default `4`, `0` = stock) |
+| `TangerineTrees::SetTerrainDepthBias(0..1024);` | Experimental: pushes the terrain's depth back this many depth units behind building floors that lie in the ground's plane (default `0` = stock) |
 | `TangerineTrees::SetAntiTile(0\|1);` | Breaks up the visible repeat of the remastered building textures listed in `buildings\antitile.csv` (default `1`) |
 | `TangerineTrees::SetFacets(0..2);` | Flat per-triangle polygon face shading contrast without blurring textures (default `0.0`, `0.35` in `hyper`) |
 | `TangerineTrees::SetEdges(0..2);` | Optional inner triangle-fold diagonal crease lines (`0` = off by default) |

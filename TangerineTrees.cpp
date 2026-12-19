@@ -4068,7 +4068,7 @@ static void uploadMapNormals(const void* block, int squareSize) {
 // the Raindance bridge's ends, stock Tribes lets the two fight for each pixel and they flicker. Remaster mode pushes
 // the engine's terrain draw back by this many depth units so the building wins; the terrain pass, which colours that
 // depth, follows it. The engine never sets a polygon offset of its own (its GFX depth-bias method has no caller).
-static float gTerrainDepthBias = 4.0f;
+static float gTerrainDepthBias = 0.0f; // off by default: 4 did not fix the Raindance bridge ends
 static float gTerrainBiasNow = 0.0f; // applied to this frame's engine terrain
 struct TerrainBias { bool on; GLboolean wasOn; GLfloat factor, units; };
 
@@ -6320,7 +6320,7 @@ static void resetToDefaults() {
 	gMist = true;
 	gFxaa = true;
 	gAntiTile = true;
-	gTerrainDepthBias = 4.0f;
+	gTerrainDepthBias = 0.0f;
 	gShowGrid = true;
 	gSkyClamp = false;
 	gSunDir[0] = -0.6124f;
@@ -6506,7 +6506,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
-	if (fabsf(gTerrainDepthBias - 4.0f) > 1e-3f) fprintf(fp, "TerrainDepthBias=%g\n", gTerrainDepthBias);
+	if (gTerrainDepthBias > 0.0f) fprintf(fp, "TerrainDepthBias=%g\n", gTerrainDepthBias);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);

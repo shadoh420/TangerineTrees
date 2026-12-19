@@ -1536,6 +1536,7 @@ static void testOpenGL() {
 		glDisable(GL_POLYGON_OFFSET_FILL);
 		glPolygonOffset(0.5f, 2.0f);
 		TerrainBias b;
+		gTerrainDepthBias = 4.0f;
 		beginTerrainBias(b, true);
 		GLfloat factor = -1, units = -1;
 		glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor);
@@ -1551,6 +1552,7 @@ static void testOpenGL() {
 		const bool idle = !glIsEnabled(GL_POLYGON_OFFSET_FILL) && units == 2.0f && gTerrainBiasNow == 0.0f;
 		endTerrainBias(b);
 		glPolygonOffset(0.0f, 0.0f);
+		gTerrainDepthBias = 0.0f;
 		check(applied && restored && idle && glGetError() == GL_NO_ERROR,
 			"Terrain depth bias: engine terrain pushed back, polygon offset restored, nothing outside Remaster");
 	}
