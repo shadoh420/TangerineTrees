@@ -1530,31 +1530,114 @@ static void testOpenGL() {
 		glDeleteTextures(1, &sentinel);
 	}
 
-	// Terrain depth bias: pushes the engine's terrain back around its draw and restores the polygon offset after;
-	// not wanted (any mode but Remaster), it changes nothing.
+	// Terrain drop: a building floor at exactly the ground's height, drawn the way 1.40 draws them (camera matrix loaded,
+	// terrain in grid coordinates under a large transform, floor in local coordinates under its own; terrain first, both
+	// LEQUAL), with the view turning 0.02 degrees a frame at about the game's pixel size. Without the drop the ground
+	// shows through the floor in a pattern that changes every frame; with it, never. Matrices are restored after.
 	{
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_LIGHTING); glDisable(GL_FOG); glDisable(GL_CULL_FACE); glDisable(GL_ALPHA_TEST);
 		glDisable(GL_POLYGON_OFFSET_FILL);
+		glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
+		glViewport(0, 0, 128, 128);
+		const double eyeXY[2] = { -256.5011, 266.5118 }, ground = 69.85; // camera from the Raindance log, 1.81 m up
+		const float terrainMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -2700, -2700, 0, 1 }; // grid = world + 2700
+		const float objMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -250.25f, 262.75f, 60.0f, 1 };
+		std::vector<uint8_t> img(128 * 128 * 4);
+		// Pixels of ground showing through the floor: per frame at most, and how many change from frame to frame.
+		auto shows = [&](double dist, double height, bool dropOn, int& changed) {
+			const double eye[3] = { eyeXY[0], eyeXY[1], ground + height };
+			std::vector<uint8_t> last;
+			int worst = 0;
+			changed = 0;
+			for (int f = 0; f < 30; ++f) {
+				const double yaw = (40.0 + 0.02 * f) * 3.14159265358979 / 180.0;
+				const double tx = eye[0] + dist * cos(yaw), ty = eye[1] + dist * sin(yaw);
+				double fw[3] = { tx - eye[0], ty - eye[1], ground - eye[2] };
+				const double fl = sqrt(fw[0] * fw[0] + fw[1] * fw[1] + fw[2] * fw[2]);
+				for (double& c : fw) c /= fl;
+				double rt[3] = { fw[1], -fw[0], 0 }; // forward x up(0,0,1)
+				const double rl = sqrt(rt[0] * rt[0] + rt[1] * rt[1]);
+				rt[0] /= rl; rt[1] /= rl;
+				const double up[3] = { rt[1] * fw[2] - rt[2] * fw[1], rt[2] * fw[0] - rt[0] * fw[2], rt[0] * fw[1] - rt[1] * fw[0] };
+				float view[16] = {};
+				for (int i = 0; i < 3; ++i) { view[i * 4 + 0] = (float)rt[i]; view[i * 4 + 1] = (float)up[i]; view[i * 4 + 2] = (float)-fw[i]; }
+				view[12] = (float)-(rt[0] * eye[0] + rt[1] * eye[1] + rt[2] * eye[2]);
+				view[13] = (float)-(up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2]);
+				view[14] = (float)(fw[0] * eye[0] + fw[1] * eye[1] + fw[2] * eye[2]);
+				view[15] = 1.0f;
+				glMatrixMode(GL_PROJECTION);
+				glLoadIdentity();
+				const double w = 0.1 * tan(3.0 * 3.14159265358979 / 180.0); // 6 degrees over 128 px: 1920 px over 90
+				glFrustum(-w, w, -w, w, 0.1, 1273.03);
+				glMatrixMode(GL_MODELVIEW);
+				glLoadMatrixf(view);
+				glClearColor(0, 0, 0, 1);
+				glClearDepth(1.0);
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				{
+					TerrainDrop drop(dropOn);
+					glPushMatrix();
+					glMultMatrixf(terrainMat);
+					glColor3ub(255, 0, 0);
+					const float gx = (float)(floor((tx + 2700.0) / 8.0) * 8.0), gy = (float)(floor((ty + 2700.0) / 8.0) * 8.0);
+					glBegin(GL_TRIANGLES);
+					for (int i = -50; i < 50; ++i)
+						for (int j = -50; j < 50; ++j) {
+							const float x0 = gx + 8.0f * i, y0 = gy + 8.0f * j, x1 = x0 + 8.0f, y1 = y0 + 8.0f, z = (float)ground;
+							glVertex3f(x0, y0, z); glVertex3f(x1, y0, z); glVertex3f(x1, y1, z);
+							glVertex3f(x0, y0, z); glVertex3f(x1, y1, z); glVertex3f(x0, y1, z);
+						}
+					glEnd();
+					glPopMatrix();
+				}
+				glPushMatrix();
+				glMultMatrixf(objMat);
+				glColor3ub(0, 255, 0);
+				const float lx = (float)(tx + 250.25), ly = (float)(ty - 262.75), lz = (float)(ground - 60.0);
+				glBegin(GL_TRIANGLES);
+				glVertex3f(lx - 400, ly - 400, lz); glVertex3f(lx + 400, ly - 400, lz); glVertex3f(lx + 400, ly + 400, lz);
+				glVertex3f(lx - 400, ly - 400, lz); glVertex3f(lx + 400, ly + 400, lz); glVertex3f(lx - 400, ly + 400, lz);
+				glEnd();
+				glPopMatrix();
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
+				int red = 0;
+				for (int i = 0; i < 128 * 128; ++i) red += img[i * 4] > 128;
+				worst = (std::max)(worst, red);
+				if (!last.empty())
+					for (int i = 0; i < 128 * 128; ++i) changed += (img[i * 4] > 128) != (last[i * 4] > 128);
+				last = img;
+			}
+			return worst;
+		};
+		// On foot at the bridge end, then flying high over it, out to the map's visible distance.
+		const double views[][2] = { { 1, 1.81 }, { 3, 1.81 }, { 10, 1.81 }, { 40, 1.81 }, { 120, 1.81 },
+			{ 150, 80 }, { 300, 80 }, { 450, 150 } };
+		int stockShows = 0, dropShows = 0;
+		printf("  coplanar floor, ground pixels showing through (most in a frame / changes over 30 frames):\n");
+		for (const auto& vw : views) {
+			int c0 = 0, c1 = 0;
+			const int s0 = shows(vw[0], vw[1], false, c0), s1 = shows(vw[0], vw[1], true, c1);
+			printf("    %3.0f m away, %3.0f m up: stock %5d / %6d, drop %5d / %5d\n", vw[0], vw[1], s0, c0, s1, c1);
+			stockShows += s0;
+			dropShows += s1 + c1;
+		}
+		GLint mode = 0;
+		glGetIntegerv(GL_MATRIX_MODE, &mode);
+		GLfloat before[16], after[16], factor = -1, units = -1;
 		glPolygonOffset(0.5f, 2.0f);
-		TerrainBias b;
-		gTerrainDepthBias = 4.0f;
-		beginTerrainBias(b, true);
-		GLfloat factor = -1, units = -1;
+		glGetFloatv(GL_MODELVIEW_MATRIX, before);
+		{ TerrainDrop drop(true); }
+		glGetFloatv(GL_MODELVIEW_MATRIX, after);
 		glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor);
 		glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
-		const bool applied = glIsEnabled(GL_POLYGON_OFFSET_FILL) && factor == 0.0f && units == gTerrainDepthBias &&
-			gTerrainBiasNow == gTerrainDepthBias && gTerrainDepthBias > 0.0f;
-		endTerrainBias(b);
-		glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor);
-		glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
-		const bool restored = !glIsEnabled(GL_POLYGON_OFFSET_FILL) && factor == 0.5f && units == 2.0f;
-		beginTerrainBias(b, false);
-		glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
-		const bool idle = !glIsEnabled(GL_POLYGON_OFFSET_FILL) && units == 2.0f && gTerrainBiasNow == 0.0f;
-		endTerrainBias(b);
+		const bool restored = memcmp(before, after, sizeof(before)) == 0 && mode == GL_MODELVIEW &&
+			!glIsEnabled(GL_POLYGON_OFFSET_FILL) && factor == 0.5f && units == 2.0f && gTerrainUnitsNow == 0.0f;
 		glPolygonOffset(0.0f, 0.0f);
-		gTerrainDepthBias = 0.0f;
-		check(applied && restored && idle && glGetError() == GL_NO_ERROR,
-			"Terrain depth bias: engine terrain pushed back, polygon offset restored, nothing outside Remaster");
+		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		check(stockShows > 0 && dropShows == 0 && restored && glGetError() == GL_NO_ERROR,
+			"Terrain drop: a coplanar building floor flickers against the ground without it, never with it");
 	}
 
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
