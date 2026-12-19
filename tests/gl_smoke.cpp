@@ -1712,6 +1712,8 @@ static void testOpenGL() {
 		gFxaa = false;
 		gSharpen = 0.0f;
 		static uint8_t bl[128 * 128 * 4];
+		GLint fieldSrcA = 0, fieldDstA = 0;
+		uint8_t fieldPre[4] = {};
 		auto bloomScene = [&](int gx) {
 			auto rect = [](int x, int y, int w, int h, float r, float g, float b, float a) {
 				glEnable(GL_SCISSOR_TEST);
@@ -1730,16 +1732,31 @@ static void testOpenGL() {
 			glVertex2f(100.0f / 64.0f - 1.0f, 20.0f / 64.0f - 1.0f); glVertex2f(120.0f / 64.0f - 1.0f, 20.0f / 64.0f - 1.0f);
 			glVertex2f(120.0f / 64.0f - 1.0f, 40.0f / 64.0f - 1.0f); glVertex2f(100.0f / 64.0f - 1.0f, 40.0f / 64.0f - 1.0f);
 			glEnd();
+			// A force field: translucent like the quad above, but marked while it draws (pixels 20..39 x 90..109).
+			FieldMarkState fm;
+			const bool marked = beginFieldMark(fm);
+			glColor4f(1.0f, 0.8f, 0.2f, 0.5f);
+			glBegin(GL_QUADS);
+			glVertex2f(20.0f / 64.0f - 1.0f, 90.0f / 64.0f - 1.0f); glVertex2f(40.0f / 64.0f - 1.0f, 90.0f / 64.0f - 1.0f);
+			glVertex2f(40.0f / 64.0f - 1.0f, 110.0f / 64.0f - 1.0f); glVertex2f(20.0f / 64.0f - 1.0f, 110.0f / 64.0f - 1.0f);
+			glEnd();
+			if (marked) endFieldMark(fm);
+			glGetIntegerv(GL_BLEND_SRC_ALPHA, &fieldSrcA);
+			glGetIntegerv(GL_BLEND_DST_ALPHA, &fieldDstA);
+			glReadPixels(30, 100, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, fieldPre);
 			glDisable(GL_BLEND);
 			glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 		};
 		auto greenSum = [](const uint8_t* p) { long s = 0; for (int i = 0; i < 128 * 128; ++i) s += p[i * 4 + 1]; return s; };
 		gBloom = 0.0f;
 		bloomScene(40);
+		const uint8_t fieldStock[4] = { fieldPre[0], fieldPre[1], fieldPre[2], fieldPre[3] };
 		applyFxaa(0, 0, 128, 128);
 		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
 		gBloom = 1.0f;
 		bloomScene(40);
+		const bool fieldRestored = fieldSrcA == GL_SRC_ALPHA && fieldDstA == GL_ONE_MINUS_SRC_ALPHA;
+		const uint8_t fieldMarked[4] = { fieldPre[0], fieldPre[1], fieldPre[2], fieldPre[3] };
 		applyFxaa(0, 0, 128, 128);
 		GLint drawFbo = -1;
 		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
@@ -1758,6 +1775,13 @@ static void testOpenGL() {
 		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
 		const long spill41 = greenSum(bl) - greenSum(line);
 		const int shapeOff = at(line, 104, 104, 0);
+		const int fieldNearOff = at(line, 43, 100, 0), fieldNearOn = at(bl, 43, 100, 0);
+		printf("  force field: pixel before the post pass %d,%d,%d alpha %d (unmarked %d,%d,%d alpha %d); 3 px outside "
+			"%d (off %d); blend factors restored %d\n", fieldMarked[0], fieldMarked[1], fieldMarked[2], fieldMarked[3],
+			fieldStock[0], fieldStock[1], fieldStock[2], fieldStock[3], fieldNearOn, fieldNearOff, fieldRestored);
+		check(fieldMarked[3] == 0 && fieldStock[3] >= 180 && memcmp(fieldMarked, fieldStock, 3) == 0 &&
+			fieldNearOn >= fieldNearOff + 8 && fieldRestored,
+			"Force field: its draw marks alpha with its colour unchanged, spills light around it, blend factors restored");
 		printf("  bloom 1: blue 4 px from the glow %d (off %d); shape patch %d, next to it %d; blended quad %d (off %d); "
 			"far %d; spilled green %ld, moved a pixel %ld\n", nearOn, nearOff, shapeIn, shapeNear, blendIn, blendOff, farOn,
 			spill40, spill41);

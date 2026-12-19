@@ -5028,6 +5028,30 @@ static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
 static unsigned gShapeDraws[2] = {};   // elevator batches without / with the shape shader, since the last Info
+static unsigned gFieldDraws = 0;       // force field batches marked for bloom, since the last Info
+static GLint gFieldBlend[2] = {};      // the last marked batch's colour blend factors
+
+// Force fields glow: while one draws, only the alpha blend factors change, to ZERO, ZERO, so every pixel it covers
+// leaves alpha 0, the bloom pass's full mark; its colour blends as stock. Nothing changes when bloom is off or alpha
+// is not written. endFieldMark puts back the factors read here.
+struct FieldMarkState { GLint src, dst, srcA, dstA; };
+static bool beginFieldMark(FieldMarkState& st) {
+	GLboolean mask[4] = {};
+	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !mask[3] || !glIsEnabled(GL_BLEND)) return false;
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st.src);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st.dst);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.srcA);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.dstA);
+	glfn.glBlendFuncSeparate(st.src, st.dst, GL_ZERO, GL_ZERO);
+	gFieldBlend[0] = st.src;
+	gFieldBlend[1] = st.dst;
+	++gFieldDraws;
+	return true;
+}
+static void endFieldMark(const FieldMarkState& st) {
+	glfn.glBlendFuncSeparate(st.src, st.dst, st.srcA, st.dstA);
+}
 
 // Only the references of every master stay loaded. Tribes has a 2 GB address space and all 170 decoded masters took
 // 820 MB of it, which starved the terrain's own decode (it crashed AntHill). A master is decoded on a worker thread
@@ -5718,34 +5742,44 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 // MODULATE layer plus the optional haze layer (shadows, translucency), stays stock.
 static void* gOrigShapeRender = NULL;
 static void* gOrigSurfaceFlush = NULL;
-static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false;
+static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false, gInForceField = false;
 typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
 	int* colors, int* haze, int arrays);
 
 static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
 	// The main image sits at ShapeBase+0x2ac; Car keeps an array of these images elsewhere, so check the owner.
+	const char* owner = self ? (const char*)self - 0x2ac : NULL;
+	const bool moveable = owner && *(void* const*)owner == MOVEABLE_VTABLE;
+	// Force fields: in stock scripts the six DoorForceField datablocks are the only Moveables with isTranslucent, a byte
+	// at datablock +0xf4 (StaticBaseData::unpack) that StaticShape's query (0x004dde10) reads through owner +0x7e8.
+	const char* data = moveable ? *(const char* const*)(owner + 0x7e8) : NULL;
+	gInForceField = data && data[0xf4] != 0 && gMode > 0;
 	gShapeFogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
 	gShapeRelief = gBldReliefTex && !gBldSwaps.empty();
 	const char* surface = rc ? *(const char* const*)rc : NULL;
 	const char* camera = rc ? *((const char* const*)rc + 1) : NULL;
-	if (!self || *(void* const*)((const char*)self - 0x2ac) != MOVEABLE_VTABLE || gMode != 5 ||
+	if (!moveable || gMode != 5 ||
 		!(gShapeFogSync || gShapeRelief) || !*GFX_HAS_VERTEX_ARRAYS || !*GFX_USE_VERTEX_ARRAYS ||
 		*GFX_MIN_ARRAY_INDICES > 0 || !surface || !camera || *(const int*)(camera + 0x04) != 0 ||
 		(*(void* const* const*)surface)[0x144 / 4] != SET_DEPTH_MODE || glIsEnabled(GL_FOG)) {
 		((TerrainRenderFn)gOrigShapeRender)(self, rc);
+		gInForceField = false;
 		return;
 	}
 	gInMoveable = true;
 	((TerrainRenderFn)gOrigShapeRender)(self, rc);
-	gInMoveable = false;
+	gInMoveable = gInForceField = false;
 }
 
 // OpenGL::Surface::drawSurfaceToBitmap (0x00424790): uvs = four texcoord arrays {count, cap, -, -, data}, haze = the
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
 static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
 	int* uvs, int* colors, int* haze, int arrays) {
+	FieldMarkState fm;
+	const bool marked = gInForceField && beginFieldMark(fm);
 	if (!gInMoveable) {
 		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+		if (marked) endFieldMark(fm);
 		return;
 	}
 	const char* s = (const char*)self;
@@ -5759,6 +5793,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	++gShapeDraws[active ? 1 : 0];
 	((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 	if (active) endStructureFog(st);
+	if (marked) endFieldMark(fm);
 }
 
 // ITRInstance::setDetailByPixels (0x004f3890, "Box3F::contains" in the export) picks an interior's detail level from
@@ -7070,6 +7105,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1],
 		gShapeDraws[0], gShapeDraws[1]);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Force field batches marked for bloom: %u (blend 0x%x 0x%x)", gFieldDraws,
+		(unsigned)gFieldBlend[0], (unsigned)gFieldBlend[1]);
+	print("%s", line);
+	gFieldDraws = 0;
 	if (!gBldLoaded) {
 		if (gBldLoad)
 			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,
