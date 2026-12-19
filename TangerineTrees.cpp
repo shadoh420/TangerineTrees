@@ -4252,7 +4252,7 @@ struct BldSwap {
 	std::vector<int> lw, lh;
 	std::vector<std::vector<uint8_t>> px; // the engine's own levels, for the restore
 };
-struct BldLoad { std::string dir; std::vector<BldMaster> out; volatile LONG done; };
+struct BldLoad { std::string dir; std::vector<BldMaster> out; volatile LONG done; volatile LONG decoded; DWORD started; };
 static std::vector<BldMaster> gBldMasters;
 static std::vector<BldSwap> gBldSwaps;
 static BldLoad* gBldLoad = NULL;
@@ -4453,6 +4453,7 @@ static DWORD WINAPI buildingLoadWorker(LPVOID param) {
 				if (decodeImageRgbaWic(wic, job->dir + "\\" + name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
 					addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
 				job->out.push_back(std::move(m));
+				InterlockedIncrement(&job->decoded);
 			}
 		} while (FindNextFileA(f, &fd));
 		FindClose(f);
@@ -4542,12 +4543,14 @@ static void restoreBuildingSwaps() {
 	dropBuildingSwaps(false);
 }
 
-// Runs once per frame. Costs two int reads when nothing is new; inspects at most 64 new names, reads back at most
-// 4 of them and swaps at most one texture per frame.
+// Runs once per frame. Costs two int reads and ensureGLReady's two GL queries when nothing is new; inspects at most
+// 64 new names, reads back at most 4 of them and swaps at most one texture per frame.
+// Loading needs no GL, so it starts at the first Mode 5 frame (usually the menu), not when the terrain first sets
+// up GL: spawned inside a base, the terrain is not drawn and the masters never loaded.
 static void tickBuildings() {
-	if (!gBldSupported || !gGlReady || wglGetCurrentContext() != gLastContext) return;
+	if (!gBldSupported) return;
 	if (!gBldEnabled || gMode != 5) {
-		if (gBldGeneration != INT_MIN) restoreBuildingSwaps();
+		if (gBldGeneration != INT_MIN && gGlReady && wglGetCurrentContext() == gLastContext) restoreBuildingSwaps();
 		return;
 	}
 	if (!gBldLoaded) {
@@ -4555,6 +4558,8 @@ static void tickBuildings() {
 			gBldLoad = new BldLoad();
 			gBldLoad->dir = getPluginSubdir("TangerineTrees\\buildings");
 			gBldLoad->done = 0;
+			gBldLoad->decoded = 0;
+			gBldLoad->started = GetTickCount();
 			HANDLE t = CreateThread(NULL, 0, buildingLoadWorker, gBldLoad, 0, NULL);
 			if (t) CloseHandle(t);
 			else gBldLoad->done = 1;
@@ -4562,11 +4567,14 @@ static void tickBuildings() {
 		}
 		if (InterlockedCompareExchange(&gBldLoad->done, 0, 0) == 0) return;
 		gBldMasters = std::move(gBldLoad->out);
+		const DWORD ms = GetTickCount() - gBldLoad->started;
 		delete gBldLoad;
 		gBldLoad = NULL;
 		gBldLoaded = true;
-		print("TangerineTrees: %s building masters loaded", std::to_string(gBldMasters.size()).c_str());
+		print("TangerineTrees: %s building masters loaded in %s ms", std::to_string(gBldMasters.size()).c_str(),
+			std::to_string(ms).c_str());
 	}
+	if (!ensureGLReady()) return;
 	if (!gBldReliefTex && !gBldReliefFailed && !gBldMasters.empty()) // before any swap, which carries the layer
 		gBldReliefFailed = !uploadBuildingRelief();
 	const GLuint* names = NULL;
@@ -5829,6 +5837,14 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gBldGlow, (int)std::count_if(gBldMasters.begin(), gBldMasters.end(), [](const BldMaster& m) { return m.glow; }),
 		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1]);
 	print("%s", line);
+	if (!gBldLoaded) {
+		if (gBldLoad)
+			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,
+				GetTickCount() - gBldLoad->started);
+		else
+			snprintf(line, sizeof(line), "  Buildings loading: not started");
+		print("%s", line);
+	}
 	gStructDraws[0] = gStructDraws[1] = 0;
 	return "True";
 }
