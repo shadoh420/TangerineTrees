@@ -885,21 +885,28 @@ static DWORD WINAPI asyncDecodeWorker(LPVOID param) {
 	job->okFlags.assign(job->reqs.size(), 0);
 	for (size_t i = 0; i < job->reqs.size(); ++i) {
 		if (InterlockedCompareExchange(&job->cancel, 0, 0) != 0) break;
-		CachedImage img;
-		if (decodeImageRgbaWic(wic, job->reqs[i].path, img) && img.w == img.h) {
-			if (InterlockedCompareExchange(&job->cancel, 0, 0) != 0) break;
-			if (job->reqs[i].needLinearMips && targetRes >= 128) {
-				if (img.w == targetRes && img.h == targetRes) {
-					buildLinearSrgbMipChain(img.rgba.data(), targetRes, img.mips);
-				} else {
-					resizeBuf.resize((size_t)targetRes * (size_t)targetRes * 4);
-					resizeRgbaBilinear(img.rgba.data(), img.w, img.h, resizeBuf.data(), targetRes, targetRes);
-					buildLinearSrgbMipChain(resizeBuf.data(), targetRes, img.mips);
+		// Tribes has a 2 GB address space: out of memory, the rest stay undecoded (stock) instead of closing the game.
+		try {
+			CachedImage img;
+			if (decodeImageRgbaWic(wic, job->reqs[i].path, img) && img.w == img.h) {
+				if (InterlockedCompareExchange(&job->cancel, 0, 0) != 0) break;
+				if (job->reqs[i].needLinearMips && targetRes >= 128) {
+					if (img.w == targetRes && img.h == targetRes) {
+						buildLinearSrgbMipChain(img.rgba.data(), targetRes, img.mips);
+					} else {
+						resizeBuf.resize((size_t)targetRes * (size_t)targetRes * 4);
+						resizeRgbaBilinear(img.rgba.data(), img.w, img.h, resizeBuf.data(), targetRes, targetRes);
+						buildLinearSrgbMipChain(resizeBuf.data(), targetRes, img.mips);
+					}
+					img.mipRes = targetRes;
 				}
-				img.mipRes = targetRes;
+				job->results[i] = std::move(img);
+				job->okFlags[i] = 1;
 			}
-			job->results[i] = std::move(img);
-			job->okFlags[i] = 1;
+		} catch (...) {
+			job->results[i] = CachedImage();
+			std::vector<uint8_t>().swap(resizeBuf);
+			break;
 		}
 	}
 	InterlockedExchange(&job->done, 1);
@@ -4233,41 +4240,61 @@ static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
 
+// Only the references of every master stay loaded. Tribes has a 2 GB address space and all 170 decoded masters took
+// 820 MB of it, which starved the terrain's own decode (it crashed AntHill). A master is decoded on a worker thread
+// when the map uses it, and decoded masters no swap uses are freed once they pass gBldBudget.
 struct BldMaster {
 	std::string name;
-	int rw, rh, mw, mh;
+	int rw = 0, rh = 0, mw = 0, mh = 0;
 	std::vector<std::vector<float>> refs;   // in-game originals (rw x rh) as grey, zero mean, unit length
+	// Decoded only when the map uses it (mips not empty):
 	std::vector<uint8_t> avg;               // master box-averaged to rw x rh, for the colour fit
 	std::vector<std::vector<uint8_t>> mips; // master mip chain, RGBA
 	std::vector<uint8_t> relief;            // BLD_RELIEF square, RGBA: RG = brightness slope, as height
 	int layer = -1;                         // its layer in TEX_ID_BLDRELIEF
 	bool glow = false;                      // relief BA hold a glow mask
+	bool requested = false;                 // queued or being decoded
+	bool failed = false;                    // its master did not decode: never asked for again
 };
 static const int BLD_RELIEF = 512;
 struct BldSwap {
 	GLuint name;
+	int master;
 	int swapLevels;
 	GLint minFilter;
 	GLfloat aniso;
 	std::vector<int> lw, lh;
 	std::vector<std::vector<uint8_t>> px; // the engine's own levels, for the restore
 };
-struct BldLoad { std::string dir; std::vector<BldMaster> out; volatile LONG done; volatile LONG decoded; DWORD started; };
+struct BldLoad { std::string dir; std::vector<BldMaster> out; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
+// Masters to decode; out[k] carries name and reference size in, the decoded pixels out.
+struct BldDecode { std::string dir; std::vector<int> idx; std::vector<BldMaster> out; std::vector<uint8_t> ok; volatile LONG done; };
+struct BldPending { GLuint name; int master; std::vector<uint8_t> live; }; // matched, waiting for its master's decode
 static std::vector<BldMaster> gBldMasters;
 static std::vector<BldSwap> gBldSwaps;
 static BldLoad* gBldLoad = NULL;
 static bool gBldLoaded = false;
+static std::string gBldDir;
+static BldDecode* gBldDecode = NULL;          // at most one decode in flight
+static std::vector<int> gBldQueue;            // masters waiting for the next decode
+static std::vector<BldPending> gBldPending;
+static size_t gBldBudget = 256u << 20;        // decoded bytes kept before unused masters are freed
 static int gBldGeneration = INT_MIN; // INT_MIN: nothing swapped or scanned
 static int gBldScanned = 0;          // names of the engine's array already inspected
 
 static bool gBldReliefFailed = false;
+static int gBldReliefCap = 0;          // layers allocated in TEX_ID_BLDRELIEF
+static std::vector<int> gBldFreeLayers; // layers of freed masters, reused before new ones
+static int gBldLayers = 0;              // layers handed out
 static void dropBuildingSwaps(bool contextLost) { // forget, without GL: the names are dead or about to be reused
 	gBldSwaps.clear();
+	gBldPending.clear();
 	gBldScanned = 0;
 	gBldGeneration = INT_MIN;
 	if (contextLost) {
 		gBldSurface = NULL;
 		gBldReliefTex = 0;
+		gBldReliefCap = 0;
 		gBldReliefFailed = false;
 	}
 }
@@ -4319,14 +4346,31 @@ static void resampleLuma(const uint8_t* img, int w, int h, std::vector<float>& o
 		}
 }
 
-static bool makeBuildingMaster(const std::string& name, const uint8_t* ref, int rw, int rh,
-	const uint8_t* mas, int mw, int mh, BldMaster& m) {
-	if (rw <= 0 || rh <= 0 || mw < rw || mh < rh || mw % rw || mh % rh || (mw & (mw - 1)) || (mh & (mh - 1)))
-		return false;
+// The recognisable part of a master: its name and first reference.
+static bool makeBuildingRef(const std::string& name, const uint8_t* ref, int rw, int rh, BldMaster& m) {
+	if (rw <= 0 || rh <= 0) return false;
 	m.refs.assign(1, {});
 	if (!greyUnit(ref, (size_t)rw * rh, m.refs[0])) return false;
 	m.name = name;
-	m.rw = rw; m.rh = rh; m.mw = mw; m.mh = mh;
+	m.rw = rw; m.rh = rh;
+	return true;
+}
+
+static bool buildMasterPixels(const uint8_t* mas, int mw, int mh, BldMaster& m);
+
+#ifdef TANGERINE_TEST
+static bool makeBuildingMaster(const std::string& name, const uint8_t* ref, int rw, int rh,
+	const uint8_t* mas, int mw, int mh, BldMaster& m) {
+	return makeBuildingRef(name, ref, rw, rh, m) && buildMasterPixels(mas, mw, mh, m);
+}
+#endif
+
+// Decodes the master's pixels into m (whose rw, rh are set): colour-fit average, mip chain and relief.
+static bool buildMasterPixels(const uint8_t* mas, int mw, int mh, BldMaster& m) {
+	const int rw = m.rw, rh = m.rh;
+	if (rw <= 0 || rh <= 0 || mw < rw || mh < rh || mw % rw || mh % rh || (mw & (mw - 1)) || (mh & (mh - 1)))
+		return false;
+	m.mw = mw; m.mh = mh;
 	m.avg.resize((size_t)rw * rh * 4);
 	boxDownRgba(mas, mw, mw / rw, mh / rh, m.avg.data(), rw, rh);
 	m.mips.assign(1, std::vector<uint8_t>(mas, mas + (size_t)mw * mh * 4));
@@ -4386,10 +4430,23 @@ static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
 	m.glow = true;
 }
 
-// One BLD_RELIEF layer per master in TEX_ID_BLDRELIEF, uploaded once after loading (and after a context loss).
-static bool uploadBuildingRelief() {
-	const int n = BLD_RELIEF, layers = (int)gBldMasters.size();
-	if (layers < 1 || layers > 254 || !glfn.glTexImage3D || !glfn.glTexSubImage3D || !glfn.glGenerateMipmap) return false;
+// One BLD_RELIEF layer per decoded master in TEX_ID_BLDRELIEF. Gives each newly decoded master a layer and uploads
+// it; the array is reallocated (doubling, at most 254 layers) when it is full, after a context loss and at first use.
+// A master keeps its layer while decoded: the swapped texture's alpha names it.
+static bool syncBuildingRelief() {
+	std::vector<int> added;
+	for (int i = 0; i < (int)gBldMasters.size(); ++i)
+		if (!gBldMasters[i].mips.empty() && gBldMasters[i].layer < 0) added.push_back(i);
+	if (added.empty() && (gBldReliefTex || gBldLayers == 0)) return true;
+	if (!glfn.glTexImage3D || !glfn.glTexSubImage3D || !glfn.glGenerateMipmap) return false;
+	for (int i : added) {
+		if (!gBldFreeLayers.empty()) { gBldMasters[i].layer = gBldFreeLayers.back(); gBldFreeLayers.pop_back(); }
+		else if (gBldLayers < 254) gBldMasters[i].layer = gBldLayers++;
+	}
+	added.erase(std::remove_if(added.begin(), added.end(), [](int i) { return gBldMasters[i].layer < 0; }), added.end());
+	if (added.empty() && gBldReliefTex) return true; // the array is full: the rest draw without relief
+	const int n = BLD_RELIEF;
+	const bool rebuild = !gBldReliefTex || gBldLayers > gBldReliefCap;
 	ScopedGlUploadState guard;
 	glfn.glActiveTexture(GL_TEXTURE7);
 	GLint prev = 0;
@@ -4400,11 +4457,16 @@ static bool uploadBuildingRelief() {
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
 	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-	glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, n, n, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-	for (int i = 0; i < layers; ++i) {
-		gBldMasters[i].layer = i;
-		glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, n, n, 1, GL_RGBA, GL_UNSIGNED_BYTE,
-			gBldMasters[i].relief.data());
+	if (rebuild) {
+		int cap = 16;
+		while (cap < gBldLayers) cap *= 2;
+		gBldReliefCap = (std::min)(cap, 254);
+		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, n, n, gBldReliefCap, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	}
+	for (int i = 0; i < (int)gBldMasters.size(); ++i) {
+		const BldMaster& m = gBldMasters[i];
+		if (m.layer >= 0 && !m.mips.empty() && (rebuild || std::find(added.begin(), added.end(), i) != added.end()))
+			glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, m.layer, n, n, 1, GL_RGBA, GL_UNSIGNED_BYTE, m.relief.data());
 	}
 	glfn.glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
 	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -4416,6 +4478,9 @@ static bool uploadBuildingRelief() {
 	glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)prev);
 	if (glGetError() != GL_NO_ERROR) {
 		for (BldMaster& m : gBldMasters) m.layer = -1;
+		gBldLayers = 0;
+		gBldFreeLayers.clear();
+		gBldReliefTex = 0;
 		return false;
 	}
 	gBldReliefTex = TEX_ID_BLDRELIEF;
@@ -4430,8 +4495,23 @@ static bool addBuildingRef(BldMaster& m, const uint8_t* ref, int w, int h) {
 	return true;
 }
 
+static void loadBuildingMasters(BldLoad* job);
+
+// Tribes has a 2 GB address space; an exception escaping this thread would close the game, so a failed allocation
+// drops every reference and leaves the buildings stock.
 static DWORD WINAPI buildingLoadWorker(LPVOID param) {
 	BldLoad* job = (BldLoad*)param;
+	try {
+		loadBuildingMasters(job);
+	} catch (...) {
+		std::vector<BldMaster>().swap(job->out);
+		job->outOfMemory = true;
+	}
+	InterlockedExchange(&job->done, 1);
+	return 0;
+}
+
+static void loadBuildingMasters(BldLoad* job) {
 	WicSession wic;
 	WIN32_FIND_DATAA fd;
 	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
@@ -4439,27 +4519,111 @@ static DWORD WINAPI buildingLoadWorker(LPVOID param) {
 		do {
 			const std::string file(fd.cFileName);
 			const std::string name = file.substr(0, file.size() - 8);
-			CachedImage ref, mas;
+			CachedImage ref;
 			BldMaster m;
-			if (decodeImageRgbaWic(wic, job->dir + "\\" + file, ref) &&
-				decodeImageRgbaWic(wic, job->dir + "\\" + name + ".png", mas) &&
-				makeBuildingMaster(name, ref.rgba.data(), ref.w, ref.h, mas.rgba.data(), mas.w, mas.h, m)) {
+			if (GetFileAttributesA((job->dir + "\\" + name + ".png").c_str()) != INVALID_FILE_ATTRIBUTES &&
+				decodeImageRgbaWic(wic, job->dir + "\\" + file, ref) &&
+				makeBuildingRef(name, ref.rgba.data(), ref.w, ref.h, m)) {
 				for (int k = 2; k <= 9; ++k) {
 					CachedImage extra;
 					if (!decodeImageRgbaWic(wic, job->dir + "\\" + name + ".ref" + std::to_string(k) + ".png", extra)) break;
 					addBuildingRef(m, extra.rgba.data(), extra.w, extra.h);
 				}
-				CachedImage glow;
-				if (decodeImageRgbaWic(wic, job->dir + "\\" + name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
-					addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
 				job->out.push_back(std::move(m));
 				InterlockedIncrement(&job->decoded);
 			}
 		} while (FindNextFileA(f, &fd));
 		FindClose(f);
 	}
+}
+
+// Decodes the requested masters and their glow masks. Each fails alone: out of memory, it stays stock.
+static DWORD WINAPI buildingDecodeWorker(LPVOID param) {
+	BldDecode* job = (BldDecode*)param;
+	WicSession wic;
+	for (size_t k = 0; k < job->out.size(); ++k) {
+		BldMaster& m = job->out[k];
+		try {
+			CachedImage mas;
+			if (!decodeImageRgbaWic(wic, job->dir + "\\" + m.name + ".png", mas) ||
+				!buildMasterPixels(mas.rgba.data(), mas.w, mas.h, m))
+				continue;
+			mas = CachedImage();
+			CachedImage glow;
+			if (decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
+				addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
+			job->ok[k] = 1;
+		} catch (...) {
+			m = BldMaster();
+		}
+	}
 	InterlockedExchange(&job->done, 1);
 	return 0;
+}
+
+static size_t decodedBytes(const BldMaster& m) {
+	size_t b = m.avg.size() + m.relief.size();
+	for (const std::vector<uint8_t>& level : m.mips) b += level.size();
+	return b;
+}
+
+// Frees decoded masters no swap or pending swap uses, once the decoded total passes gBldBudget. The engine's swapped
+// texture holds its own copy, so a master is only needed again for a later copy of the same texture.
+static void evictBuildingMasters() {
+	size_t total = 0;
+	for (const BldMaster& m : gBldMasters) total += decodedBytes(m);
+	for (int i = 0; i < (int)gBldMasters.size() && total > gBldBudget; ++i) {
+		BldMaster& m = gBldMasters[i];
+		if (m.mips.empty() || m.requested) continue;
+		bool used = false;
+		for (const BldSwap& s : gBldSwaps) used |= s.master == i;
+		for (const BldPending& p : gBldPending) used |= p.master == i;
+		if (used) continue;
+		total -= decodedBytes(m);
+		std::vector<uint8_t>().swap(m.avg);
+		std::vector<std::vector<uint8_t>>().swap(m.mips);
+		std::vector<uint8_t>().swap(m.relief);
+		if (m.layer >= 0) gBldFreeLayers.push_back(m.layer);
+		m.layer = -1;
+		m.glow = false;
+	}
+}
+
+// Takes a finished decode's masters and starts the next one. No GL.
+static void pumpBuildingDecode() {
+	if (gBldDecode && InterlockedCompareExchange(&gBldDecode->done, 0, 0) != 0) {
+		for (size_t k = 0; k < gBldDecode->idx.size(); ++k) {
+			BldMaster& m = gBldMasters[gBldDecode->idx[k]];
+			BldMaster& d = gBldDecode->out[k];
+			m.requested = false;
+			if (!gBldDecode->ok[k]) { m.failed = true; continue; }
+			m.mw = d.mw; m.mh = d.mh;
+			m.avg.swap(d.avg);
+			m.mips.swap(d.mips);
+			m.relief.swap(d.relief);
+			m.glow = d.glow;
+		}
+		delete gBldDecode;
+		gBldDecode = NULL;
+		evictBuildingMasters();
+	}
+	if (gBldDecode || gBldQueue.empty()) return;
+	BldDecode* job = new BldDecode();
+	job->dir = gBldDir;
+	job->idx.swap(gBldQueue);
+	for (int i : job->idx) {
+		BldMaster m;
+		m.name = gBldMasters[i].name;
+		m.rw = gBldMasters[i].rw;
+		m.rh = gBldMasters[i].rh;
+		job->out.push_back(std::move(m));
+	}
+	job->ok.assign(job->idx.size(), 0);
+	job->done = 0;
+	gBldDecode = job;
+	HANDLE t = CreateThread(NULL, 0, buildingDecodeWorker, job, 0, NULL);
+	if (t) CloseHandle(t);
+	else job->done = 1; // every master in it is marked failed
 }
 
 // The engine's texture name array, or false when the surface or cache does not look like 1.40's.
@@ -4543,10 +4707,11 @@ static void restoreBuildingSwaps() {
 	dropBuildingSwaps(false);
 }
 
-// Runs once per frame. Costs two int reads and ensureGLReady's two GL queries when nothing is new; inspects at most
-// 64 new names, reads back at most 4 of them and swaps at most one texture per frame.
+// Runs once per frame. Costs two int reads, ensureGLReady's two GL queries and a pass over the master list when
+// nothing is new; inspects at most 64 new names, reads back at most 4 of them and swaps at most one texture per frame.
+// A match whose master is not decoded yet is queued; the swap follows when the worker has it.
 // Loading needs no GL, so it starts at the first Mode 5 frame (usually the menu), not when the terrain first sets
-// up GL: spawned inside a base, the terrain is not drawn and the masters never loaded.
+// up GL: spawned inside a base, the terrain is not drawn and the references never loaded.
 static void tickBuildings() {
 	if (!gBldSupported) return;
 	if (!gBldEnabled || gMode != 5) {
@@ -4556,10 +4721,11 @@ static void tickBuildings() {
 	if (!gBldLoaded) {
 		if (!gBldLoad) {
 			gBldLoad = new BldLoad();
-			gBldLoad->dir = getPluginSubdir("TangerineTrees\\buildings");
+			gBldLoad->dir = gBldDir = getPluginSubdir("TangerineTrees\\buildings");
 			gBldLoad->done = 0;
 			gBldLoad->decoded = 0;
 			gBldLoad->started = GetTickCount();
+			gBldLoad->outOfMemory = false;
 			HANDLE t = CreateThread(NULL, 0, buildingLoadWorker, gBldLoad, 0, NULL);
 			if (t) CloseHandle(t);
 			else gBldLoad->done = 1;
@@ -4568,15 +4734,17 @@ static void tickBuildings() {
 		if (InterlockedCompareExchange(&gBldLoad->done, 0, 0) == 0) return;
 		gBldMasters = std::move(gBldLoad->out);
 		const DWORD ms = GetTickCount() - gBldLoad->started;
+		const bool outOfMemory = gBldLoad->outOfMemory;
 		delete gBldLoad;
 		gBldLoad = NULL;
 		gBldLoaded = true;
-		print("TangerineTrees: %s building masters loaded in %s ms", std::to_string(gBldMasters.size()).c_str(),
+		if (outOfMemory) print("TangerineTrees: building references not loaded, out of memory");
+		else print("TangerineTrees: %s building references loaded in %s ms", std::to_string(gBldMasters.size()).c_str(),
 			std::to_string(ms).c_str());
 	}
+	pumpBuildingDecode();
 	if (!ensureGLReady()) return;
-	if (!gBldReliefTex && !gBldReliefFailed && !gBldMasters.empty()) // before any swap, which carries the layer
-		gBldReliefFailed = !uploadBuildingRelief();
+	if (!gBldReliefFailed) gBldReliefFailed = !syncBuildingRelief(); // before any swap, which carries the layer
 	const GLuint* names = NULL;
 	int count = 0;
 	if (gBldMasters.empty() || !readTexCache(gBldSurface, names, count)) return;
@@ -4584,7 +4752,15 @@ static void tickBuildings() {
 		dropBuildingSwaps(false); // flushed: the engine deleted every name
 		gBldGeneration = *gTexGeneration;
 	}
-	if (gBldScanned >= count) return;
+	// A pending match whose master has arrived takes this frame's swap; one whose master failed is dropped.
+	int ready = -1;
+	for (int i = 0; i < (int)gBldPending.size() && ready < 0;) {
+		const BldMaster& m = gBldMasters[gBldPending[i].master];
+		if (m.requested) ++i;
+		else if (m.mips.empty()) gBldPending.erase(gBldPending.begin() + i);
+		else ready = i;
+	}
+	if (ready < 0 && gBldScanned >= count) return;
 
 	ScopedGlUploadState guard;
 	glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
@@ -4599,9 +4775,22 @@ static void tickBuildings() {
 	}
 	glfn.glActiveTexture(GL_TEXTURE0);
 	while (glGetError() != GL_NO_ERROR) {}
+	if (ready >= 0) {
+		BldPending p = std::move(gBldPending[ready]);
+		gBldPending.erase(gBldPending.begin() + ready);
+		BldSwap s;
+		if (glIsTexture(p.name)) {
+			glBindTexture(GL_TEXTURE_2D, p.name);
+			if (swapBuildingTexture(p.name, gBldMasters[p.master], p.live, s)) {
+				s.master = p.master;
+				gBldSwaps.push_back(std::move(s));
+			}
+		}
+	}
 	std::vector<uint8_t> live;
 	std::vector<float> grey;
-	for (int inspected = 0, readbacks = 0; gBldScanned < count && inspected < 64 && readbacks < 4; ++inspected) {
+	for (int inspected = 0, readbacks = 0; ready < 0 && gBldScanned < count && inspected < 64 && readbacks < 4;
+		++inspected) {
 		const GLuint name = names[gBldScanned++];
 		if (!glIsTexture(name)) continue;
 		glBindTexture(GL_TEXTURE_2D, name);
@@ -4619,19 +4808,29 @@ static void tickBuildings() {
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
 		if (glGetError() != GL_NO_ERROR || !opaque || !greyUnit(live.data(), (size_t)w * h, grey)) continue;
 		// A true match correlates 1.000 on every map measured; look-alike textures reach 0.96.
-		const BldMaster* best = NULL;
+		int best = -1;
 		float bestCorr = 0.99f;
-		for (const BldMaster& m : gBldMasters) {
+		for (int k = 0; k < (int)gBldMasters.size(); ++k) {
+			const BldMaster& m = gBldMasters[k];
 			if (m.rw != w || m.rh != h) continue;
 			for (const std::vector<float>& ref : m.refs) {
 				float c = 0.0f;
 				for (size_t i = 0; i < grey.size(); ++i) c += grey[i] * ref[i];
-				if (c >= bestCorr) { bestCorr = c; best = &m; }
+				if (c >= bestCorr) { bestCorr = c; best = k; }
 			}
 		}
-		if (!best) continue;
+		if (best < 0 || gBldMasters[best].failed) continue;
+		BldMaster& m = gBldMasters[best];
+		if (m.mips.empty()) { // decode it; swap when it arrives
+			if (!m.requested) { m.requested = true; gBldQueue.push_back(best); }
+			gBldPending.push_back({ name, best, live });
+			continue;
+		}
 		BldSwap s;
-		if (swapBuildingTexture(name, *best, live, s)) gBldSwaps.push_back(std::move(s));
+		if (swapBuildingTexture(name, m, live, s)) {
+			s.master = best;
+			gBldSwaps.push_back(std::move(s));
+		}
 		break; // one upload per frame
 	}
 	if (packBuf) glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packBuf);
@@ -5806,7 +6005,7 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	const char* ver = gGlVersionStr.empty() ? "not yet rendered" : gGlVersionStr.c_str();
 	print("TangerineTrees %s | GL: %s", VERSION, ver);
 	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
-	char line[280];
+	char line[400];
 	snprintf(line, sizeof(line),
 		"  Mode: %s | preset=%s [%d/%d] | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f fog=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
 		modeName(gMode), kPresets[gCurrentPreset].name, gCurrentPreset + 1, kPresetCount,
@@ -5830,9 +6029,16 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gStats.level0Squares, gStats.level0DynSquares, gStats.midSquares, gStats.farSquares,
 		gLastTrsHazeDist, gLastTrsVisDist, gStats.lastRenderMs);
 	print("%s", line);
-	snprintf(line, sizeof(line), "  Buildings: %s | masters=%d swapped=%d | engine names scanned=%d | "
-		"relief %.2f %s, glow %.2f on %d | detail range x%.1f%s | interior draws stock=%u shader=%u",
-		!gBldSupported ? "unavailable" : gBldEnabled ? "on" : "off", (int)gBldMasters.size(), (int)gBldSwaps.size(),
+	int decoded = 0;
+	size_t decodedMb = 0;
+	for (const BldMaster& m : gBldMasters) {
+		decoded += !m.mips.empty();
+		decodedMb += decodedBytes(m);
+	}
+	snprintf(line, sizeof(line), "  Buildings: %s | masters=%d decoded=%d (%d MB, %d queued) swapped=%d | engine names "
+		"scanned=%d | relief %.2f %s, glow %.2f on %d | detail range x%.1f%s | interior draws stock=%u shader=%u",
+		!gBldSupported ? "unavailable" : gBldEnabled ? "on" : "off", (int)gBldMasters.size(), decoded,
+		(int)(decodedMb >> 20), (int)gBldPending.size(), (int)gBldSwaps.size(),
 		gBldScanned, gBldRelief, gBldReliefTex ? "uploaded" : gBldReliefFailed ? "failed" : "pending",
 		gBldGlow, (int)std::count_if(gBldMasters.begin(), gBldMasters.end(), [](const BldMaster& m) { return m.glow; }),
 		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1]);

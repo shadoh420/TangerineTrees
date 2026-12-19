@@ -1257,6 +1257,72 @@ static void testOpenGL() {
 			glDeleteTextures(1, &copy);
 		}
 
+		// Only the reference is loaded: the first match queues the master's decode, the swap follows when the worker
+		// has it, and the decoded master is freed once no swap uses it and the budget is passed.
+		{
+			char dir[MAX_PATH];
+			GetTempPathA(MAX_PATH, dir);
+			const std::string bldDir = std::string(dir) + "tt_smoke_bld";
+			CreateDirectoryA(bldDir.c_str(), NULL);
+			{ // the master as a 24-bit BMP: WIC goes by the content, not the .png name
+				std::vector<unsigned char> bmp(54 + 32 * 32 * 3, 0);
+				bmp[0] = 'B'; bmp[1] = 'M';
+				*(uint32_t*)&bmp[2] = (uint32_t)bmp.size();
+				*(uint32_t*)&bmp[10] = 54;
+				*(uint32_t*)&bmp[14] = 40;
+				*(int32_t*)&bmp[18] = 32;
+				*(int32_t*)&bmp[22] = -32; // top-down
+				*(uint16_t*)&bmp[26] = 1;
+				*(uint16_t*)&bmp[28] = 24;
+				for (int i = 0; i < 32 * 32; ++i)
+					for (int c = 0; c < 3; ++c) bmp[54 + i * 3 + c] = mas[i * 4 + 2 - c];
+				FILE* f = NULL;
+				if (!fopen_s(&f, (bldDir + "\\ext_lazy.png").c_str(), "wb") && f) {
+					fwrite(bmp.data(), 1, bmp.size(), f);
+					fclose(f);
+				}
+			}
+			GLuint lazy = 0;
+			glGenTextures(1, &lazy);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, lazy);
+			for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
+				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			BldMaster r;
+			const bool refOnly = makeBuildingRef("ext_lazy", orig[0].data(), 8, 8, r) && r.mips.empty();
+			gBldMasters.assign(1, r);
+			gBldDir = bldDir;
+			names[0] = lazy;
+			*(int*)(cache + 0x08) = 1;
+			generation = 11;
+			gMode = 5;
+			tickBuildings();
+			const bool queued = gBldSwaps.empty() && gBldPending.size() == 1 && gBldMasters[0].requested;
+			for (int i = 0; i < 400 && gBldSwaps.empty(); ++i) {
+				Sleep(5);
+				tickBuildings();
+			}
+			levelOf(lazy, 0, w);
+			check(refOnly && queued && gBldSwaps.size() == 1 && w == 32 && gBldPending.empty() && gBldMasters[0].layer >= 0 &&
+				unitsKept() && glGetError() == GL_NO_ERROR, "Buildings: an undecoded master is decoded on demand, then swapped");
+
+			const size_t budget = gBldBudget;
+			gBldBudget = 0;
+			evictBuildingMasters();
+			const bool keptInUse = !gBldMasters[0].mips.empty();
+			gMode = 0;
+			tickBuildings(); // restores: no swap uses it any more
+			evictBuildingMasters();
+			check(keptInUse && gBldMasters[0].mips.empty() && gBldMasters[0].layer < 0 && !gBldFreeLayers.empty(),
+				"Buildings: a decoded master is freed over budget only when no swap uses it");
+			gBldBudget = budget;
+			glDeleteTextures(1, &lazy);
+			DeleteFileA((bldDir + "\\ext_lazy.png").c_str());
+			RemoveDirectoryA(bldDir.c_str());
+		}
+
 		gMode = prevMode;
 		gBldSurface = NULL;
 		gBldSupported = false;
