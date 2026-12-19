@@ -125,6 +125,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetMist(0\|1);` | Haze bank at the map's own visible distance, so far hills emerge from haze instead of open sky. Shows no terrain past that distance (default `1`) |
 | `TangerineTrees::SetFxaa(0\|1);` | FXAA: smooths jagged polygon edges of the 3D view; the HUD stays sharp (default `1`) |
 | `TangerineTrees::SetBloom(0..4);` | Bloom: the lights painted into the remastered building textures spill a soft glow over what is around them on screen (default `1`, `0` = off). Needs a frame with an alpha channel; where the graphics driver gives none, nothing changes |
+| `TangerineTrees::SetBloomDebug(0..2);` | Debug view: `1` shows the lights that bloom (white on black), `2` the bloom alone (default `0`) |
 | `TangerineTrees::SetSharpen(0..1);` | Contrast-adaptive sharpening of the 3D view after FXAA (AMD FidelityFX CAS's kernel): restores texture detail without halos on strong edges; the HUD is untouched (default `0.3`, `0` = off) |
 | `TangerineTrees::SetTerrainDrop(0..0.5);` | Lowers the ground by this many metres while it is drawn, so a building floor that the ground rises slightly through, as at the Raindance bridge's south end (14 cm), stops flickering against it. Things standing on the ground are drawn that much above it (default `0.15`, `0` = stock) |
 | `TangerineTrees::SetAntiTile(0\|1);` | Breaks up the visible repeat of the remastered building textures listed in `buildings\antitile.csv` (default `1`) |

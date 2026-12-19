@@ -2513,6 +2513,7 @@ static GLuint gSharpProg = 0;
 static bool gSharpFailed = false;
 static GLint gLocSharpTex = -1, gLocSharpRcp = -1, gLocSharpOrigin = -1, gLocSharpAmount = -1;
 static float gBloom = 1.0f;            // bloom from remastered buildings' glow cores, 0..4 (0 = off)
+static int gBloomDebug = 0;            // TangerineTrees::SetBloomDebug: 1 the glow marks alone, 2 the bloom alone
 static GLuint gBloomProg = 0, gBloomFbo = 0;
 static bool gBloomFailed = false;
 static GLint gBloomW = 0, gBloomH = 0; // TEX_ID_BLOOM_A/B's allocated size (a quarter of the view)
@@ -4152,8 +4153,10 @@ static const char* kBloomFS =
 "            wsum += w;\n"
 "        }\n"
 "        fragColor = vec4(sum / wsum, 1.0);\n"
-"    } else {\n"
+"    } else if (uMode == 2) {\n"
 "        fragColor = vec4(texture(uTex, (gl_FragCoord.xy - uOrigin) * uRcp).rgb * uAmount, 1.0);\n"
+"    } else {\n" // debug: the mark's weight, from the view's copy
+"        fragColor = vec4(vec3(clamp(1.0 - texelFetch(uTex, ivec2(gl_FragCoord.xy - uOrigin), 0).a / 0.7, 0.0, 1.0)), 1.0);\n"
 "    }\n"
 "}\n";
 
@@ -4336,9 +4339,14 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glfn.glUniform1i(gLocBloomMode, 2);
 			glfn.glUniform2f(gLocBloomRcp, 1.0f / (float)(bw * 4), 1.0f / (float)(bh * 4));
 			glfn.glUniform2f(gLocBloomOrigin, (float)x, (float)y);
-			glfn.glUniform1f(gLocBloomAmount, gBloom);
-			glEnable(GL_BLEND);
-			glBlendFunc(GL_ONE, GL_ONE);
+			glfn.glUniform1f(gLocBloomAmount, gBloomDebug == 2 ? 1.0f : gBloom);
+			if (gBloomDebug == 1) { // the marks alone, white on black
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+				glfn.glUniform1i(gLocBloomMode, 3);
+			} else if (gBloomDebug != 2) { // 2: the bloom alone, in place of the view
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_ONE, GL_ONE);
+			}
 			fullScreen();
 		}
 	}
@@ -6213,6 +6221,14 @@ static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) 
 	return "True";
 }
 
+static const char* __cdecl cmdSetBloomDebug(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 2) return "False";
+	gBloomDebug = v;
+	print("TangerineTrees: bloom debug view = %s", v == 1 ? "glow marks" : v == 2 ? "bloom alone" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdSetTerrainDrop(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 0.5f) return "False";
@@ -7097,6 +7113,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetTerrainDrop", cmdSetTerrainDrop, 0);
 	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
+	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
