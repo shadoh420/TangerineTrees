@@ -2086,6 +2086,7 @@ static const GLuint TEX_ID_SKY     = 0x54540007u;
 static const GLuint TEX_ID_SCENE   = 0x54540008u;
 static const GLuint TEX_ID_MAPNORMALS = 0x54540009u;
 static const GLuint TEX_ID_BLDRELIEF = 0x5454000Au; // building remaster relief, one layer per master
+static const GLuint TEX_ID_FXAA = 0x5454000Bu;      // copy of the 3D view for the FXAA pass
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2282,6 +2283,11 @@ static int gNormalOverrideCount = 0;
 static GLuint gVao = 0;
 static GLuint gVbo = 0;
 static GLuint gEbo = 0;
+static bool gFxaa = true;             // FXAA over the 3D view, before the HUD draws over it
+static GLuint gFxaaProg = 0;
+static bool gFxaaFailed = false;      // shader failed on this context: stay stock
+static GLint gFxaaTexW = 0, gFxaaTexH = 0; // TEX_ID_FXAA's allocated size
+static GLint gLocFxaaTex = -1, gLocFxaaRcp = -1, gLocFxaaOrigin = -1;
 static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
 static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
@@ -2420,6 +2426,9 @@ static void resetGLHandlesForNewContext() {
 	gSkyFbo = 0;
 	gSceneFbo = 0;
 	gSceneValid = false;
+	gFxaaProg = 0;
+	gFxaaFailed = false;
+	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
 	gMapNormalsBlock = NULL;
@@ -2469,6 +2478,8 @@ static void releaseGLResources() {
 			glDeleteTextures(1, &TEX_ID_SCENE);
 		}
 		if (gMapNormalsEpoch) glDeleteTextures(1, &TEX_ID_MAPNORMALS);
+		if (gFxaaProg) glfn.glDeleteProgram(gFxaaProg);
+		if (gFxaaTexW) glDeleteTextures(1, &TEX_ID_FXAA);
 		if (glfn.hasPbo && (gSkyPbo[0] || gSkyPbo[1])) glfn.glDeleteBuffers(2, gSkyPbo);
 	}
 	resetGLHandlesForNewContext();
@@ -3746,6 +3757,163 @@ static void drawBackdrop(const char* camera) {
 	if (!isfinite(camFwdZ)) camFwdZ = 0.0f;
 	captureSkySnapshot((std::max)(-1.0f, (std::min)(1.0f, camFwdZ)), camera);
 	if (gSkyBlend > 0.001f && gHasSkyTex) drawMist();
+}
+
+// ---------------------------------------------------------------------------------------
+// FXAA: smooths polygon edges of the finished 3D view, before the HUD is drawn over it. The view is copied to
+// TEX_ID_FXAA and drawn back through a luma edge filter (after Lottes' FXAA 3.11 quality algorithm): pixels whose
+// neighbourhood has no contrast are copied unchanged; along an edge, each pixel is shifted across it by how far it
+// lies from the edge's ends, so a stair-step becomes a gradient. Alpha in the frame is left as it was.
+
+static const char* kFxaaVS =
+"#version 330 compatibility\n"
+"void main() { gl_Position = gl_Vertex; }\n";
+
+static const char* kFxaaFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform vec2 uRcp;\n"    // 1 / copied size
+"uniform vec2 uOrigin;\n" // window position of the copy's first pixel
+"out vec4 fragColor;\n"
+"float luma(vec2 uv) { return dot(texture(uTex, uv).rgb, vec3(0.299, 0.587, 0.114)); }\n"
+"float lumaAt(vec2 uv, int x, int y) { return luma(uv + vec2(x, y) * uRcp); }\n"
+"void main() {\n"
+"    vec2 uv = (gl_FragCoord.xy - uOrigin) * uRcp;\n"
+"    vec3 rgbM = texture(uTex, uv).rgb;\n"
+"    float lM = dot(rgbM, vec3(0.299, 0.587, 0.114));\n"
+"    float lN = lumaAt(uv, 0, 1), lS = lumaAt(uv, 0, -1), lE = lumaAt(uv, 1, 0), lW = lumaAt(uv, -1, 0);\n"
+"    float lMax = max(lM, max(max(lN, lS), max(lE, lW)));\n"
+"    float lMin = min(lM, min(min(lN, lS), min(lE, lW)));\n"
+"    float range = lMax - lMin;\n"
+"    if (range < max(0.0312, lMax * 0.125)) { fragColor = vec4(rgbM, 1.0); return; }\n"
+"    float lNW = lumaAt(uv, -1, 1), lNE = lumaAt(uv, 1, 1), lSW = lumaAt(uv, -1, -1), lSE = lumaAt(uv, 1, -1);\n"
+     // Sub-pixel: a lone bright or dark pixel is blended toward its neighbourhood.
+"    float lAvg = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;\n"
+"    float sub = smoothstep(0.0, 1.0, clamp(abs(lAvg - lM) / range, 0.0, 1.0));\n"
+"    sub = sub * sub * 0.75;\n"
+     // A horizontal edge changes down the columns: second differences of the W, centre and E columns.
+"    float edgeH = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);\n"
+"    float edgeV = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);\n"
+"    bool horz = edgeH >= edgeV;\n"
+"    float l1 = horz ? lS : lW, l2 = horz ? lN : lE;\n"
+"    float g1 = abs(l1 - lM), g2 = abs(l2 - lM);\n"
+"    float stepLen = horz ? uRcp.y : uRcp.x;\n"
+"    float lLocal, grad;\n"
+"    if (g1 >= g2) { stepLen = -stepLen; lLocal = 0.5 * (l1 + lM); grad = g1; }\n"
+"    else { lLocal = 0.5 * (l2 + lM); grad = g2; }\n"
+"    vec2 cuv = uv + (horz ? vec2(0.0, stepLen) : vec2(stepLen, 0.0)) * 0.5;\n"
+"    vec2 off = horz ? vec2(uRcp.x, 0.0) : vec2(0.0, uRcp.y);\n"
+"    float gScaled = grad * 0.25;\n"
+"    vec2 uv1 = cuv - off, uv2 = cuv + off;\n"
+"    float e1 = luma(uv1) - lLocal, e2 = luma(uv2) - lLocal;\n"
+"    bool d1 = abs(e1) >= gScaled, d2 = abs(e2) >= gScaled;\n"
+"    const float Q[10] = float[](1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 4.0, 8.0);\n"
+"    for (int i = 0; i < 10 && !(d1 && d2); ++i) {\n"
+"        if (!d1) { uv1 -= off * Q[i]; e1 = luma(uv1) - lLocal; d1 = abs(e1) >= gScaled; }\n"
+"        if (!d2) { uv2 += off * Q[i]; e2 = luma(uv2) - lLocal; d2 = abs(e2) >= gScaled; }\n"
+"    }\n"
+"    float dist1 = horz ? uv.x - uv1.x : uv.y - uv1.y;\n"
+"    float dist2 = horz ? uv2.x - uv.x : uv2.y - uv.y;\n"
+"    bool closer1 = dist1 < dist2;\n"
+"    float px = 0.5 - min(dist1, dist2) / (dist1 + dist2);\n"
+"    bool correct = ((closer1 ? e1 : e2) < 0.0) != (lM < lLocal);\n"
+"    float o = max(correct ? px : 0.0, sub);\n"
+"    fragColor = vec4(texture(uTex, uv + (horz ? vec2(0.0, stepLen) : vec2(stepLen, 0.0)) * o).rgb, 1.0);\n"
+"}\n";
+
+static bool ensureFxaa() {
+	if (gFxaaProg) return true;
+	if (gFxaaFailed) return false;
+	gFxaaProg = buildProgram(kFxaaVS, kFxaaFS);
+	if (!gFxaaProg) {
+		gFxaaFailed = true;
+		print("TangerineTrees: FXAA unavailable on this driver.");
+		return false;
+	}
+	gLocFxaaTex = glfn.glGetUniformLocation(gFxaaProg, "uTex");
+	gLocFxaaRcp = glfn.glGetUniformLocation(gFxaaProg, "uRcp");
+	gLocFxaaOrigin = glfn.glGetUniformLocation(gFxaaProg, "uOrigin");
+	return true;
+}
+
+// Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer.
+// Restores every state it touches.
+static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
+	if (w < 16 || h < 16 || !ensureFxaa()) return;
+	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
+	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+	glGetIntegerv(GL_READ_BUFFER, &prevReadBuf);
+	glGetIntegerv(GL_DRAW_BUFFER, &prevDrawBuf);
+	glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | GL_TEXTURE_BIT |
+		GL_CURRENT_BIT | GL_VIEWPORT_BIT | GL_SCISSOR_BIT | GL_STENCIL_BUFFER_BIT);
+	glfn.glActiveTexture(GL_TEXTURE7);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+	if (glfn.hasSamplers) {
+		glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler);
+		if (prevSampler) glfn.glBindSampler(7, 0);
+	}
+
+	// Copy the view from the buffer being drawn.
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevDrawFbo);
+	glReadBuffer((GLenum)prevDrawBuf);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+	if (gFxaaTexW != w || gFxaaTexH != h) {
+		ScopedGlUploadState glGuard;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		gFxaaTexW = w;
+		gFxaaTexH = h;
+	}
+	glfn.glActiveTexture(GL_TEXTURE7);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+
+	// Draw it back filtered: no depth, blend or test of any kind; colour only, alpha kept.
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+	glDisable(GL_BLEND);
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_COLOR_LOGIC_OP);
+	glDisable(GL_POLYGON_STIPPLE);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glDisable(GL_FOG);
+	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+	glViewport(x, y, w, h);
+	glfn.glUseProgram(gFxaaProg);
+	glfn.glBindVertexArray(0);
+	glfn.glUniform1i(gLocFxaaTex, 7);
+	glfn.glUniform2f(gLocFxaaRcp, 1.0f / (float)w, 1.0f / (float)h);
+	glfn.glUniform2f(gLocFxaaOrigin, (float)x, (float)y);
+	glBegin(GL_QUADS);
+	glVertex2f(-1.0f, -1.0f);
+	glVertex2f(1.0f, -1.0f);
+	glVertex2f(1.0f, 1.0f);
+	glVertex2f(-1.0f, 1.0f);
+	glEnd();
+
+	glfn.glUseProgram((GLuint)prevProgram);
+	glfn.glBindVertexArray((GLuint)prevVao);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+	if (prevSampler) glfn.glBindSampler(7, (GLuint)prevSampler);
+	glReadBuffer((GLenum)prevReadBuf);
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
+	glPopAttrib();
+	glfn.glActiveTexture((GLenum)prevActive);
 }
 
 // Heights are stored row by row (y major), and full-detail squares with x + y even take the (x,y)-(x+1,y+1) diagonal.
@@ -5034,6 +5202,46 @@ static bool patchDetailCall() {
 	FlushInstructionCache(GetCurrentProcess(), call, 5);
 	return true;
 }
+
+// SimGui::TSControl::onRender (0x005578a0) draws the 3D view, then calls SimGui::Control::onRender, which draws its
+// child controls: the HUD. That one call is redirected here, so FXAA runs on the finished view and never on the HUD.
+static void* const CONTROL_RENDER = (void*)0x00546890;   // SimGui::Control::onRender
+static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after push eax/ecx/edx/ebp, mov ecx, esi
+typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
+
+static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
+	if (gFxaa && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
+		// The top control (the canvas content) spans the window, so its extent is the window's size.
+		const char* p = (const char*)ctl;
+		const char* root = p;
+		int left = 0, top = 0;
+		for (int depth = 0; p && depth < 64; ++depth, p = *(const char* const*)(p + 0xcc)) {
+			left += *(const int*)(p + 0x1f0);
+			top += *(const int*)(p + 0x1f4);
+			root = p;
+		}
+		const int w = *(const int*)((const char*)ctl + 0x1f8), h = *(const int*)((const char*)ctl + 0x1fc);
+		const int winW = *(const int*)(root + 0x1f8), winH = *(const int*)(root + 0x1fc);
+		const int x0 = (std::max)(0, left), x1 = (std::min)(winW, left + w);
+		const int y0 = (std::max)(0, top), y1 = (std::min)(winH, top + h);
+		if (x1 > x0 && y1 > y0) applyFxaa(x0, winH - y1, x1 - x0, y1 - y0);
+	}
+	((ControlRenderFn)CONTROL_RENDER)(ctl, edx, surface, a, b, c);
+}
+
+static bool patchTsHudCall() {
+	static const BYTE before[6] = { 0x50, 0x51, 0x52, 0x55, 0x8b, 0xce };
+	BYTE* call = TS_HUD_CALL;
+	if (!isReadableMemoryRange(call - 6, 11) || memcmp(call - 6, before, 6) != 0 || call[0] != 0xe8) return false;
+	if ((BYTE*)CONTROL_RENDER != call + 5 + *(const int32_t*)(call + 1)) return false;
+	DWORD previous, ignored;
+	if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &previous)) return false;
+	*(int32_t*)(call + 1) = (int32_t)((BYTE*)hookTsHudRender - (call + 5)); // setup runs at a frame's end, between draws
+	VirtualProtect(call + 1, 4, previous, &ignored);
+	FlushInstructionCache(GetCurrentProcess(), call, 5);
+	return true;
+}
 #endif
 
 // ---------------------------------------------------------------------------------------
@@ -5394,6 +5602,14 @@ static const char* __cdecl cmdSetMist(void*, int, int argc, const char** argv) {
 	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
 	gMist = v != 0;
 	print("TangerineTrees: horizon haze bank = %s", gMist ? "on" : "off");
+	return "True";
+}
+
+static const char* __cdecl cmdSetFxaa(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gFxaa = v != 0;
+	print("TangerineTrees: FXAA = %s", gFxaa ? "on" : "off");
 	return "True";
 }
 
@@ -5848,6 +6064,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "skyblend") v = gSkyBlend;
 	else if (key == "atmofog") v = gAtmoFog;
 	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
+	else if (key == "fxaa") v = gFxaa ? 1.0f : 0.0f;
 	else if (key == "facets") v = gFacetStrength;
 	else if (key == "polygrid") v = gPolyGridStrength;
 	else if (key == "picmip") v = gPicmip;
@@ -5898,6 +6115,7 @@ static void resetToDefaults() {
 	gLastActiveMode = 5;
 	gAlpha = 0.55f;
 	gMist = true;
+	gFxaa = true;
 	gShowGrid = true;
 	gSkyClamp = false;
 	gSunDir[0] = -0.6124f;
@@ -5992,6 +6210,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("alpha", gAlpha, 0.0f, 1.0f);
 	if (tryBool("worldhaze", gWorldHazeSync)) gHasSkyAvg = false;
 	tryBool("mist", gMist);
+	tryBool("fxaa", gFxaa);
 	tryBool("grid", gShowGrid);
 
 	auto itSun = kv.find("sundir");
@@ -6078,6 +6297,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (gWorldHazeSync != p.worldHaze) fprintf(fp, "WorldHaze=%s\n", gWorldHazeSync ? "true" : "false");
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
+	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
@@ -6220,6 +6440,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetSkyAmbient", cmdSetSkyAmbient, 0);
 	addCommand(console, 0, "TangerineTrees::SetWorldHaze", cmdSetWorldHaze, 0);
 	addCommand(console, 0, "TangerineTrees::SetMist", cmdSetMist, 0);
+	addCommand(console, 0, "TangerineTrees::SetFxaa", cmdSetFxaa, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
@@ -6310,6 +6531,7 @@ static void setup() {
 		print("TangerineTrees: elevator shading unavailable; elevators draw stock.");
 	gBldDetailPatched = patchDetailCall();
 	if (!gBldDetailPatched) print("TangerineTrees: building detail range unavailable on this Tribes.exe.");
+	if (!patchTsHudCall()) print("TangerineTrees: FXAA unavailable on this Tribes.exe.");
 	// Building remaster: the texture cache's flush (generation counter, name count) and bind (Surface+0x2e4).
 	static const BYTE flushFn[13] = { 0x83, 0x05, 0x54, 0x73, 0x6c, 0x00, 0x01, 0x56, 0x8b, 0xf1, 0x8b, 0x46, 0x08 };
 	static const BYTE bindFn[13] = { 0x53, 0x55, 0x8b, 0x6c, 0x24, 0x0c, 0x56, 0x8b, 0xb5, 0xe4, 0x02, 0x00, 0x00 };

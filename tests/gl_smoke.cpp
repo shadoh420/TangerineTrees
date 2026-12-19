@@ -1389,6 +1389,70 @@ static void testOpenGL() {
 		glDeleteTextures(1, &keep);
 	}
 
+	// FXAA: a shallow black/white edge drawn without anti-aliasing gets intermediate pixels along it; flat areas
+	// and every GL state the pass touches stay as they were.
+	{
+		glfn.glUseProgram(0);
+		glfn.glBindVertexArray(0);
+		glViewport(0, 0, 128, 128);
+		glMatrixMode(GL_PROJECTION); glLoadIdentity();
+		glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_TEXTURE_2D); glDisable(GL_SCISSOR_TEST);
+		glDisable(GL_LIGHTING); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor3f(1.0f, 1.0f, 1.0f);
+		glBegin(GL_QUADS); // white below a line rising 0.3 across the width: long stair-steps
+		glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 0.13f); glVertex2f(-1.0f, -0.17f);
+		glEnd();
+		static uint8_t before[128 * 128 * 4], after[128 * 128 * 4];
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, before);
+		auto mids = [](const uint8_t* px) {
+			int n = 0;
+			for (int i = 0; i < 128 * 128; ++i) n += px[i * 4] > 8 && px[i * 4] < 247;
+			return n;
+		};
+
+		// Sentinel state the pass must restore.
+		const GLuint sentinel = 0x5454FFF0u;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, sentinel);
+		const uint8_t one[4] = { 1, 2, 3, 4 };
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glEnable(GL_BLEND); glEnable(GL_DEPTH_TEST); glEnable(GL_SCISSOR_TEST);
+		glScissor(0, 0, 128, 128);
+		glDepthMask(GL_TRUE);
+		glfn.glUseProgram(gTerrainProg);
+		while (glGetError() != GL_NO_ERROR) {}
+
+		applyFxaa(0, 0, 128, 128);
+		const GLenum err = glGetError();
+		GLint prog = 0, act = 0, tex7 = 0, vp[4] = {}, depthMask = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glGetIntegerv(GL_VIEWPORT, vp);
+		glGetIntegerv(GL_DEPTH_WRITEMASK, &depthMask);
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex7);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		const bool enables = glIsEnabled(GL_BLEND) && glIsEnabled(GL_DEPTH_TEST) && glIsEnabled(GL_SCISSOR_TEST);
+		glfn.glUseProgram(0);
+		glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, after);
+
+		printf("  FXAA edge pixels between black and white: before %d, after %d\n", mids(before), mids(after));
+		check(gFxaaProg != 0 && err == GL_NO_ERROR, "FXAA: shader builds and the pass raises no GL error");
+		check(mids(before) == 0 && mids(after) >= 64,
+			"FXAA: the aliased edge gains intermediate pixels (none before)");
+		check(after[(2 * 128 + 2) * 4] == 255 && after[(125 * 128 + 125) * 4] == 0 &&
+			after[(2 * 128 + 125) * 4] == 255 && after[(125 * 128 + 2) * 4] == 0,
+			"FXAA: flat areas away from the edge are unchanged");
+		check(prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && tex7 == (GLint)sentinel && enables && depthMask &&
+			vp[0] == 0 && vp[2] == 128 && vp[3] == 128, "FXAA: program, texture unit, binding, enables and viewport restored");
+		glDeleteTextures(1, &sentinel);
+	}
+
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
 	{
 		GLuint oldProg = gTerrainProg;
