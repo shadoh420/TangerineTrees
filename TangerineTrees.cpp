@@ -2091,6 +2091,8 @@ static const GLuint TEX_ID_SCENE   = 0x54540008u;
 static const GLuint TEX_ID_MAPNORMALS = 0x54540009u;
 static const GLuint TEX_ID_BLDRELIEF = 0x5454000Au; // building remaster relief, one layer per master
 static const GLuint TEX_ID_FXAA = 0x5454000Bu;      // copy of the 3D view for the FXAA pass
+static const GLuint TEX_ID_BLOOM_A = 0x5454000Cu;   // bloom, a quarter of the view: glow, then blurred
+static const GLuint TEX_ID_BLOOM_B = 0x5454000Du;   // bloom's half-blurred step
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2131,6 +2133,7 @@ static const char* STRUCT_FRAG_SRC =
 "uniform float uSunOn;\n"          // 1: relief lit through the wall's own normal; 0: from the texture's top left
 "uniform float uSunReal;\n"        // 1: uSunEye is the map's own sun (highlights allowed)
 "uniform float uShine;\n"          // 0 = no shine
+"uniform float uBloomOut;\n"       // 1: mark glow cores in alpha for the bloom pass
 "uniform vec4 uMat[64];\n"         // per relief layer (4 a vec4): metal * 16 + roughness, 0..15 each; 0 = none
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
@@ -2334,6 +2337,9 @@ static const char* STRUCT_FRAG_SRC =
 "    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
 "    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
 "    fragColor = vec4(mix(mix(uHazeColor, sky, w), col.rgb, vis), col.a);\n"
+     // Bloom mark: a glow core leaves alpha below 0.7 (0 at full glow) for the post pass. Nothing else in the frame
+     // writes alpha that low: blending over an opaque frame leaves at least 0.75.
+"    if (uBloomOut > 0.5 && r.a * vis > 0.004) fragColor.a = 0.7 * (1.0 - r.a * vis);\n"
 "    if (uBldDebug > 2.5)\n"
 "        fragColor.rgb = glint;\n"
 "    else if (uBldDebug > 1.5)\n"
@@ -2398,7 +2404,7 @@ static float gBldShine = 0.2f;     // TangerineTrees::SetBuildingShine: highligh
                                    // (0.2: the user's choice in game; 1 was a bit too strong)
 static float gMatCode[256];        // per relief layer: metal * 16 + roughness (0 = no material)
 static unsigned gMatVersion = 1, gMatUploaded = 0; // gMatCode is in the structure program when they match
-static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1;
+static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1, gLocStructBloomOut = -1;
 // Camera rotation (world to eye, GL column-major 3x3), read where the terrain is drawn: there the modelview is the
 // camera's own matrix, while a building's draw adds the building's rotation. Older than 250 ms, it is not used.
 static float gViewRot[9];
@@ -2506,6 +2512,13 @@ static float gSharpen = 0.3f;          // contrast-adaptive sharpening after FXA
 static GLuint gSharpProg = 0;
 static bool gSharpFailed = false;
 static GLint gLocSharpTex = -1, gLocSharpRcp = -1, gLocSharpOrigin = -1, gLocSharpAmount = -1;
+static float gBloom = 1.0f;            // bloom from remastered buildings' glow cores, 0..4 (0 = off)
+static int gBloomDebug = 0;            // TangerineTrees::SetBloomDebug: 1 the glow marks alone, 2 the bloom alone
+static GLuint gBloomProg = 0, gBloomFbo = 0;
+static bool gBloomFailed = false;
+static GLint gBloomW = 0, gBloomH = 0; // TEX_ID_BLOOM_A/B's allocated size (a quarter of the view)
+static GLint gLocBloomTex = -1, gLocBloomMode = -1, gLocBloomDir = -1, gLocBloomSigma = -1, gLocBloomRcp = -1,
+	gLocBloomOrigin = -1, gLocBloomAmount = -1;
 static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
 static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
@@ -2648,6 +2661,9 @@ static void resetGLHandlesForNewContext() {
 	gFxaaFailed = false;
 	gSharpProg = 0;
 	gSharpFailed = false;
+	gBloomProg = gBloomFbo = 0;
+	gBloomFailed = false;
+	gBloomW = gBloomH = 0;
 	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
@@ -2700,6 +2716,12 @@ static void releaseGLResources() {
 		if (gMapNormalsEpoch) glDeleteTextures(1, &TEX_ID_MAPNORMALS);
 		if (gFxaaProg) glfn.glDeleteProgram(gFxaaProg);
 		if (gSharpProg) glfn.glDeleteProgram(gSharpProg);
+		if (gBloomProg) glfn.glDeleteProgram(gBloomProg);
+		if (gBloomFbo) glfn.glDeleteFramebuffers(1, &gBloomFbo);
+		if (gBloomW) {
+			const GLuint ids[2] = { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B };
+			glDeleteTextures(2, ids);
+		}
 		if (gFxaaTexW) glDeleteTextures(1, &TEX_ID_FXAA);
 		if (glfn.hasPbo && (gSkyPbo[0] || gSkyPbo[1])) glfn.glDeleteBuffers(2, gSkyPbo);
 	}
@@ -2860,6 +2882,7 @@ static bool ensureGLReady() {
 		gLocStructMat = glfn.glGetUniformLocation(gStructProg, "uMat");
 		gLocStructSunReal = glfn.glGetUniformLocation(gStructProg, "uSunReal");
 		gLocStructShine = glfn.glGetUniformLocation(gStructProg, "uShine");
+		gLocStructBloomOut = glfn.glGetUniformLocation(gStructProg, "uBloomOut");
 		gMatUploaded = 0; // a new program holds no materials yet
 		gLocStructAtSeed = glfn.glGetUniformLocation(gStructProg, "uAtSeed");
 		gLocStructAtCount = glfn.glGetUniformLocation(gStructProg, "uAtCount");
@@ -4093,6 +4116,70 @@ static bool ensureSharpen() {
 	return true;
 }
 
+// Bloom: the remastered buildings' glow cores (marked in the frame's alpha by the building shader, below 0.7) spill
+// light over whatever is around them on screen. Mode 0 shrinks the marked colour to a quarter of the view (an exact 4x4
+// box of texels, so a light moving by a pixel brightens its neighbours smoothly), mode 1 blurs it (a Gaussian along
+// uDir, run across and then down; sigma a fixed share of the view's height), mode 2 adds it to the frame. Without an alpha channel the
+// frame reads alpha 1 everywhere: nothing is marked and nothing changes.
+static const char* kBloomFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform int uMode;\n"
+"uniform vec2 uDir;\n"     // blur direction in texels
+"uniform float uSigma;\n"  // blur sigma in texels
+"uniform vec2 uRcp;\n"     // composite: 1 / view size
+"uniform vec2 uOrigin;\n"  // composite: window position of the view's first pixel
+"uniform float uAmount;\n"
+"out vec4 fragColor;\n"
+"void main() {\n"
+"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+"    if (uMode == 0) {\n"
+"        ivec2 size = textureSize(uTex, 0);\n"
+"        vec3 sum = vec3(0.0);\n"
+"        for (int y = 0; y < 4; ++y)\n"
+"            for (int x = 0; x < 4; ++x) {\n"
+"                vec4 t = texelFetch(uTex, min(p * 4 + ivec2(x, y), size - 1), 0);\n"
+"                sum += t.rgb * clamp(1.0 - t.a / 0.7, 0.0, 1.0);\n"
+"            }\n"
+"        fragColor = vec4(sum / 16.0, 1.0);\n"
+"    } else if (uMode == 1) {\n"
+"        ivec2 size = textureSize(uTex, 0);\n"
+"        int r = int(ceil(uSigma * 3.0));\n"
+"        vec3 sum = vec3(0.0);\n"
+"        float wsum = 0.0;\n"
+"        for (int i = -r; i <= r; ++i) {\n"
+"            float w = exp(-0.5 * float(i * i) / (uSigma * uSigma));\n"
+"            sum += w * texelFetch(uTex, clamp(p + ivec2(uDir) * i, ivec2(0), size - 1), 0).rgb;\n"
+"            wsum += w;\n"
+"        }\n"
+"        fragColor = vec4(sum / wsum, 1.0);\n"
+"    } else if (uMode == 2) {\n"
+"        fragColor = vec4(texture(uTex, (gl_FragCoord.xy - uOrigin) * uRcp).rgb * uAmount, 1.0);\n"
+"    } else {\n" // debug: the mark's weight, from the view's copy
+"        fragColor = vec4(vec3(clamp(1.0 - texelFetch(uTex, ivec2(gl_FragCoord.xy - uOrigin), 0).a / 0.7, 0.0, 1.0)), 1.0);\n"
+"    }\n"
+"}\n";
+
+static bool ensureBloom() {
+	if (gBloomProg) return true;
+	if (gBloomFailed) return false;
+	gBloomProg = buildProgram(kFxaaVS, kBloomFS);
+	if (gBloomProg) glfn.glGenFramebuffers(1, &gBloomFbo);
+	if (!gBloomProg || !gBloomFbo) {
+		gBloomFailed = true;
+		print("TangerineTrees: bloom unavailable on this driver.");
+		return false;
+	}
+	gLocBloomTex = glfn.glGetUniformLocation(gBloomProg, "uTex");
+	gLocBloomMode = glfn.glGetUniformLocation(gBloomProg, "uMode");
+	gLocBloomDir = glfn.glGetUniformLocation(gBloomProg, "uDir");
+	gLocBloomSigma = glfn.glGetUniformLocation(gBloomProg, "uSigma");
+	gLocBloomRcp = glfn.glGetUniformLocation(gBloomProg, "uRcp");
+	gLocBloomOrigin = glfn.glGetUniformLocation(gBloomProg, "uOrigin");
+	gLocBloomAmount = glfn.glGetUniformLocation(gBloomProg, "uAmount");
+	return true;
+}
+
 static bool ensureFxaa() {
 	if (gFxaaProg) return true;
 	if (gFxaaFailed) return false;
@@ -4109,10 +4196,12 @@ static bool ensureFxaa() {
 }
 
 // Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
-// FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result. Restores every state it touches.
+// FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom (gBloom > 0) added over it. Restores every
+// state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
-	if (w < 16 || h < 16 || !(fxaa || sharpen)) return;
+	const bool bloom = gBloom > 0.0f && ensureBloom();
+	if (w < 16 || h < 16 || !(fxaa || sharpen || bloom)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -4175,8 +4264,10 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		glVertex2f(-1.0f, 1.0f);
 		glEnd();
 	};
+	bool copied = false; // TEX_ID_FXAA holds the view (its alpha, the bloom mark, is never changed by these passes)
 	if (fxaa) {
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		copied = true;
 		glfn.glUseProgram(gFxaaProg);
 		glfn.glUniform1i(gLocFxaaTex, 7);
 		glfn.glUniform2f(gLocFxaaRcp, 1.0f / (float)w, 1.0f / (float)h);
@@ -4185,12 +4276,79 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	}
 	if (sharpen) {
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		copied = true;
 		glfn.glUseProgram(gSharpProg);
 		glfn.glUniform1i(gLocSharpTex, 7);
 		glfn.glUniform2f(gLocSharpRcp, 1.0f / (float)w, 1.0f / (float)h);
 		glfn.glUniform2f(gLocSharpOrigin, (float)x, (float)y);
 		glfn.glUniform1f(gLocSharpAmount, (std::min)(gSharpen, 1.0f));
 		fullScreen();
+	}
+	if (bloom) {
+		if (!copied) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		const GLint bw = w / 4, bh = h / 4;
+		bool ok = true;
+		if (gBloomW != bw || gBloomH != bh) {
+			for (GLuint id : { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B }) {
+				{
+					ScopedGlUploadState glGuard;
+					glfn.glActiveTexture(GL_TEXTURE7);
+					glBindTexture(GL_TEXTURE_2D, id);
+					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+				}
+				glfn.glActiveTexture(GL_TEXTURE7);
+				glBindTexture(GL_TEXTURE_2D, id);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			}
+			gBloomW = bw;
+			gBloomH = bh;
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gBloomFbo);
+			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_BLOOM_A, 0);
+			ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+			if (!ok) {
+				gBloomFailed = true;
+				print("TangerineTrees: bloom unavailable on this driver (render target).");
+			}
+		}
+		if (ok) {
+			glfn.glUseProgram(gBloomProg);
+			glfn.glUniform1i(gLocBloomTex, 7);
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gBloomFbo);
+			glViewport(0, 0, bw, bh);
+			// The view's glow, shrunk: TEX_ID_FXAA -> A; blurred across: A -> B; and down: B -> A.
+			auto step = [&](GLuint src, GLuint dst, int mode, float dx, float dy) {
+				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+				glBindTexture(GL_TEXTURE_2D, src);
+				glfn.glUniform1i(gLocBloomMode, mode);
+				glfn.glUniform2f(gLocBloomDir, dx, dy);
+				fullScreen();
+			};
+			glfn.glUniform1f(gLocBloomSigma, (std::max)(1.0f, bh * 0.015f)); // 16 px at 1080
+			step(TEX_ID_FXAA, TEX_ID_BLOOM_A, 0, 0.0f, 0.0f);
+			step(TEX_ID_BLOOM_A, TEX_ID_BLOOM_B, 1, 1.0f, 0.0f);
+			step(TEX_ID_BLOOM_B, TEX_ID_BLOOM_A, 1, 0.0f, 1.0f);
+			// Added over the view, colour only.
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+			glViewport(x, y, w, h);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_BLOOM_A);
+			glfn.glUniform1i(gLocBloomMode, 2);
+			glfn.glUniform2f(gLocBloomRcp, 1.0f / (float)(bw * 4), 1.0f / (float)(bh * 4));
+			glfn.glUniform2f(gLocBloomOrigin, (float)x, (float)y);
+			glfn.glUniform1f(gLocBloomAmount, gBloomDebug == 2 ? 1.0f : gBloom);
+			if (gBloomDebug == 1) { // the marks alone, white on black
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+				glfn.glUniform1i(gLocBloomMode, 3);
+			} else if (gBloomDebug != 2) { // 2: the bloom alone, in place of the view
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_ONE, GL_ONE);
+			}
+			fullScreen();
+		}
 	}
 
 	glfn.glUseProgram((GLuint)prevProgram);
@@ -4199,6 +4357,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	if (prevSampler) glfn.glBindSampler(7, (GLuint)prevSampler);
 	glReadBuffer((GLenum)prevReadBuf);
 	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
 	glPopAttrib();
 	glfn.glActiveTexture((GLenum)prevActive);
 }
@@ -4807,6 +4966,19 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	}
 	glfn.glUniform1f(gLocStructSunReal, sunReal ? 1.0f : 0.0f);
 	glfn.glUniform1f(gLocStructShine, gBldShine);
+	// Bloom mark only where alpha is written as is: no alpha test, alpha writes on, blend off or replacing.
+	bool bloomOut = relief && gBloom > 0.0f && !glIsEnabled(GL_ALPHA_TEST);
+	if (bloomOut) {
+		GLboolean mask[4] = {};
+		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+		GLint src = GL_ONE, dst = GL_ZERO;
+		if (glIsEnabled(GL_BLEND)) {
+			glGetIntegerv(GL_BLEND_SRC_ALPHA, &src);
+			glGetIntegerv(GL_BLEND_DST_ALPHA, &dst);
+		}
+		bloomOut = mask[3] && src == GL_ONE && dst == GL_ZERO;
+	}
+	glfn.glUniform1f(gLocStructBloomOut, bloomOut ? 1.0f : 0.0f);
 	if (gMatUploaded != gMatVersion) {
 		glfn.glUniform4fv(gLocStructMat, 64, gMatCode);
 		gMatUploaded = gMatVersion;
@@ -4856,6 +5028,30 @@ static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
 static unsigned gShapeDraws[2] = {};   // elevator batches without / with the shape shader, since the last Info
+static unsigned gFieldDraws = 0;       // force field batches marked for bloom, since the last Info
+static GLint gFieldBlend[2] = {};      // the last marked batch's colour blend factors
+
+// Force fields glow: while one draws, only the alpha blend factors change, to ZERO, ZERO, so every pixel it covers
+// leaves alpha 0, the bloom pass's full mark; its colour blends as stock. Nothing changes when bloom is off or alpha
+// is not written. endFieldMark puts back the factors read here.
+struct FieldMarkState { GLint src, dst, srcA, dstA; };
+static bool beginFieldMark(FieldMarkState& st) {
+	GLboolean mask[4] = {};
+	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !mask[3] || !glIsEnabled(GL_BLEND)) return false;
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st.src);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st.dst);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.srcA);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.dstA);
+	glfn.glBlendFuncSeparate(st.src, st.dst, GL_ZERO, GL_ZERO);
+	gFieldBlend[0] = st.src;
+	gFieldBlend[1] = st.dst;
+	++gFieldDraws;
+	return true;
+}
+static void endFieldMark(const FieldMarkState& st) {
+	glfn.glBlendFuncSeparate(st.src, st.dst, st.srcA, st.dstA);
+}
 
 // Only the references of every master stay loaded. Tribes has a 2 GB address space and all 170 decoded masters took
 // 820 MB of it, which starved the terrain's own decode (it crashed AntHill). A master is decoded on a worker thread
@@ -5546,34 +5742,44 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 // MODULATE layer plus the optional haze layer (shadows, translucency), stays stock.
 static void* gOrigShapeRender = NULL;
 static void* gOrigSurfaceFlush = NULL;
-static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false;
+static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false, gInForceField = false;
 typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
 	int* colors, int* haze, int arrays);
 
 static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
 	// The main image sits at ShapeBase+0x2ac; Car keeps an array of these images elsewhere, so check the owner.
+	const char* owner = self ? (const char*)self - 0x2ac : NULL;
+	const bool moveable = owner && *(void* const*)owner == MOVEABLE_VTABLE;
+	// Force fields: in stock scripts the six DoorForceField datablocks are the only Moveables with isTranslucent, a byte
+	// at datablock +0xf4 (StaticBaseData::unpack) that StaticShape's query (0x004dde10) reads through owner +0x7e8.
+	const char* data = moveable ? *(const char* const*)(owner + 0x7e8) : NULL;
+	gInForceField = data && data[0xf4] != 0 && gMode > 0;
 	gShapeFogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
 	gShapeRelief = gBldReliefTex && !gBldSwaps.empty();
 	const char* surface = rc ? *(const char* const*)rc : NULL;
 	const char* camera = rc ? *((const char* const*)rc + 1) : NULL;
-	if (!self || *(void* const*)((const char*)self - 0x2ac) != MOVEABLE_VTABLE || gMode != 5 ||
+	if (!moveable || gMode != 5 ||
 		!(gShapeFogSync || gShapeRelief) || !*GFX_HAS_VERTEX_ARRAYS || !*GFX_USE_VERTEX_ARRAYS ||
 		*GFX_MIN_ARRAY_INDICES > 0 || !surface || !camera || *(const int*)(camera + 0x04) != 0 ||
 		(*(void* const* const*)surface)[0x144 / 4] != SET_DEPTH_MODE || glIsEnabled(GL_FOG)) {
 		((TerrainRenderFn)gOrigShapeRender)(self, rc);
+		gInForceField = false;
 		return;
 	}
 	gInMoveable = true;
 	((TerrainRenderFn)gOrigShapeRender)(self, rc);
-	gInMoveable = false;
+	gInMoveable = gInForceField = false;
 }
 
 // OpenGL::Surface::drawSurfaceToBitmap (0x00424790): uvs = four texcoord arrays {count, cap, -, -, data}, haze = the
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
 static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
 	int* uvs, int* colors, int* haze, int arrays) {
+	FieldMarkState fm;
+	const bool marked = gInForceField && beginFieldMark(fm);
 	if (!gInMoveable) {
 		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+		if (marked) endFieldMark(fm);
 		return;
 	}
 	const char* s = (const char*)self;
@@ -5587,6 +5793,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	++gShapeDraws[active ? 1 : 0];
 	((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 	if (active) endStructureFog(st);
+	if (marked) endFieldMark(fm);
 }
 
 // ITRInstance::setDetailByPixels (0x004f3890, "Box3F::contains" in the export) picks an interior's detail level from
@@ -5622,7 +5829,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	if ((gFxaa || gSharpen > 0.0f) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -6038,6 +6245,22 @@ static const char* __cdecl cmdSetSharpen(void*, int, int argc, const char** argv
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
 	gSharpen = v;
 	print("TangerineTrees: sharpening = %s", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
+	gBloom = v;
+	print("TangerineTrees: bloom = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetBloomDebug(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 2) return "False";
+	gBloomDebug = v;
+	print("TangerineTrees: bloom debug view = %s", v == 1 ? "glow marks" : v == 2 ? "bloom alone" : "off");
 	return "True";
 }
 
@@ -6529,6 +6752,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
 	else if (key == "fxaa") v = gFxaa ? 1.0f : 0.0f;
 	else if (key == "sharpen") v = gSharpen;
+	else if (key == "bloom") v = gBloom;
 	else if (key == "antitile") v = gAntiTile ? 1.0f : 0.0f;
 	else if (key == "buildingnormals") v = gBldNormals ? 1.0f : 0.0f;
 	else if (key == "terraindrop") v = gTerrainDrop;
@@ -6584,6 +6808,7 @@ static void resetToDefaults() {
 	gMist = true;
 	gFxaa = true;
 	gSharpen = 0.3f;
+	gBloom = 1.0f;
 	gAntiTile = true;
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
@@ -6667,6 +6892,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("detail", gDetailStrength, 0.0f, 2.0f);
 	tryFloat("terraindrop", gTerrainDrop, 0.0f, 0.5f);
 	tryFloat("sharpen", gSharpen, 0.0f, 1.0f);
+	tryFloat("bloom", gBloom, 0.0f, 4.0f);
 	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
@@ -6772,6 +6998,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
 	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.2f\n", gSharpen);
+	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.2f\n", gBloom);
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
@@ -6878,6 +7105,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1],
 		gShapeDraws[0], gShapeDraws[1]);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Force field batches marked for bloom: %u (blend 0x%x 0x%x)", gFieldDraws,
+		(unsigned)gFieldBlend[0], (unsigned)gFieldBlend[1]);
+	print("%s", line);
+	gFieldDraws = 0;
 	if (!gBldLoaded) {
 		if (gBldLoad)
 			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,
@@ -6920,6 +7151,8 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetAntiTile", cmdSetAntiTile, 0);
 	addCommand(console, 0, "TangerineTrees::SetTerrainDrop", cmdSetTerrainDrop, 0);
 	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
+	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
+	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);

@@ -938,6 +938,23 @@ static void testOpenGL() {
 		const float tint[3] = { 0.5f, 0.75f, 1.0f };
 		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
 		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
+		// Bloom mark: the glow core leaves alpha 0 (full glow, no haze); with bloom off, or drawn blended (the mark
+		// would make the wall see-through), alpha stays 255.
+		const int markOn = px[(64 * 128 + 32) * 4 + 3];
+		const float bloomWas = gBloom;
+		gBloom = 0.0f;
+		drawRelief();
+		const int markOff = px[(64 * 128 + 32) * 4 + 3];
+		gBloom = 1.0f;
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		drawRelief();
+		glDisable(GL_BLEND);
+		const int markBlend = px[(64 * 128 + 32) * 4 + 3];
+		gBloom = bloomWas;
+		printf("  bloom mark alpha: glow %d, bloom off %d, blended %d\n", markOn, markOff, markBlend);
+		check(markOn <= 1 && markOff == 255 && markBlend == 255 && glGetError() == GL_NO_ERROR,
+			"Bloom mark: a glow core marks alpha; bloom off or a blended draw leaves it opaque");
 
 		// Sun-facing relief: a wall facing the camera (identity camera, so world = eye), u running across it, height
 		// rising along u at full slope, under a white lightmap. The map's sun comes in through the planet globals. The
@@ -1687,6 +1704,91 @@ static void testOpenGL() {
 		check(gSharpProg != 0 && mids(after) >= 64 && after[(2 * 128 + 2) * 4] == 255 && after[(125 * 128 + 125) * 4] == 0 &&
 			prog2 == (GLint)gTerrainProg && act2 == GL_TEXTURE3 && glGetError() == GL_NO_ERROR,
 			"FXAA + sharpen: the edge stays smoothed, flat areas exact, program and texture unit restored");
+
+		// Bloom: a 4x4 glow patch (alpha 0, the building shader's mark) on grey spills its colour onto the grey around it.
+		// A shape-like patch written with alpha 0.82 and a translucent quad blended over the grey (alpha 0.75) add
+		// nothing; far grey stays exact; moving the patch by a pixel keeps the spilled light's total.
+		const float bloomWas = gBloom;
+		gFxaa = false;
+		gSharpen = 0.0f;
+		static uint8_t bl[128 * 128 * 4];
+		GLint fieldSrcA = 0, fieldDstA = 0;
+		uint8_t fieldPre[4] = {};
+		auto bloomScene = [&](int gx) {
+			auto rect = [](int x, int y, int w, int h, float r, float g, float b, float a) {
+				glEnable(GL_SCISSOR_TEST);
+				glScissor(x, y, w, h);
+				glClearColor(r, g, b, a);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glDisable(GL_SCISSOR_TEST);
+			};
+			rect(0, 0, 128, 128, 128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f);
+			rect(gx, 64, 4, 4, 0.1f, 0.4f, 1.0f, 0.0f);
+			rect(100, 100, 8, 8, 0.9f, 0.9f, 0.9f, 0.82f);
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			glColor4f(1.0f, 1.0f, 1.0f, 0.5f);
+			glBegin(GL_QUADS); // pixels 100..119 x 20..39
+			glVertex2f(100.0f / 64.0f - 1.0f, 20.0f / 64.0f - 1.0f); glVertex2f(120.0f / 64.0f - 1.0f, 20.0f / 64.0f - 1.0f);
+			glVertex2f(120.0f / 64.0f - 1.0f, 40.0f / 64.0f - 1.0f); glVertex2f(100.0f / 64.0f - 1.0f, 40.0f / 64.0f - 1.0f);
+			glEnd();
+			// A force field: translucent like the quad above, but marked while it draws (pixels 20..39 x 90..109).
+			FieldMarkState fm;
+			const bool marked = beginFieldMark(fm);
+			glColor4f(1.0f, 0.8f, 0.2f, 0.5f);
+			glBegin(GL_QUADS);
+			glVertex2f(20.0f / 64.0f - 1.0f, 90.0f / 64.0f - 1.0f); glVertex2f(40.0f / 64.0f - 1.0f, 90.0f / 64.0f - 1.0f);
+			glVertex2f(40.0f / 64.0f - 1.0f, 110.0f / 64.0f - 1.0f); glVertex2f(20.0f / 64.0f - 1.0f, 110.0f / 64.0f - 1.0f);
+			glEnd();
+			if (marked) endFieldMark(fm);
+			glGetIntegerv(GL_BLEND_SRC_ALPHA, &fieldSrcA);
+			glGetIntegerv(GL_BLEND_DST_ALPHA, &fieldDstA);
+			glReadPixels(30, 100, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, fieldPre);
+			glDisable(GL_BLEND);
+			glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+		};
+		auto greenSum = [](const uint8_t* p) { long s = 0; for (int i = 0; i < 128 * 128; ++i) s += p[i * 4 + 1]; return s; };
+		gBloom = 0.0f;
+		bloomScene(40);
+		const uint8_t fieldStock[4] = { fieldPre[0], fieldPre[1], fieldPre[2], fieldPre[3] };
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		gBloom = 1.0f;
+		bloomScene(40);
+		const bool fieldRestored = fieldSrcA == GL_SRC_ALPHA && fieldDstA == GL_ONE_MINUS_SRC_ALPHA;
+		const uint8_t fieldMarked[4] = { fieldPre[0], fieldPre[1], fieldPre[2], fieldPre[3] };
+		applyFxaa(0, 0, 128, 128);
+		GLint drawFbo = -1;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, bl);
+		auto at = [](const uint8_t* p, int x, int y, int c) { return (int)p[(y * 128 + x) * 4 + c]; };
+		const int nearOff = at(line, 47, 65, 2), nearOn = at(bl, 47, 65, 2);
+		const int shapeNear = at(bl, 104, 98, 0), shapeIn = at(bl, 104, 104, 0), blendIn = at(bl, 110, 30, 0);
+		const int blendOff = at(line, 110, 30, 0), farOn = at(bl, 10, 10, 0);
+		const long spill40 = greenSum(bl) - greenSum(line);
+		bloomScene(41);
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, bl);
+		gBloom = 0.0f;
+		bloomScene(41);
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		const long spill41 = greenSum(bl) - greenSum(line);
+		const int shapeOff = at(line, 104, 104, 0);
+		const int fieldNearOff = at(line, 43, 100, 0), fieldNearOn = at(bl, 43, 100, 0);
+		printf("  force field: pixel before the post pass %d,%d,%d alpha %d (unmarked %d,%d,%d alpha %d); 3 px outside "
+			"%d (off %d); blend factors restored %d\n", fieldMarked[0], fieldMarked[1], fieldMarked[2], fieldMarked[3],
+			fieldStock[0], fieldStock[1], fieldStock[2], fieldStock[3], fieldNearOn, fieldNearOff, fieldRestored);
+		check(fieldMarked[3] == 0 && fieldStock[3] >= 180 && memcmp(fieldMarked, fieldStock, 3) == 0 &&
+			fieldNearOn >= fieldNearOff + 8 && fieldRestored,
+			"Force field: its draw marks alpha with its colour unchanged, spills light around it, blend factors restored");
+		printf("  bloom 1: blue 4 px from the glow %d (off %d); shape patch %d, next to it %d; blended quad %d (off %d); "
+			"far %d; spilled green %ld, moved a pixel %ld\n", nearOn, nearOff, shapeIn, shapeNear, blendIn, blendOff, farOn,
+			spill40, spill41);
+		check(nearOn >= nearOff + 8 && shapeNear == 128 && shapeIn == shapeOff && blendIn == blendOff && farOn == 128 &&
+			spill40 > 0 && labs(spill41 - spill40) * 20 <= spill40 && drawFbo == 0 && glGetError() == GL_NO_ERROR,
+			"Bloom: only marked glow spills, smoothly as it moves; shapes and translucent draws add nothing; draw FBO restored");
+		gBloom = bloomWas;
 		gFxaa = fxaaWas;
 		gSharpen = sharpenWas;
 	}
