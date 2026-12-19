@@ -939,6 +939,37 @@ static void testOpenGL() {
 		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
 		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
 
+		// Anti-tiling: a 2x2 swapped texture repeated 4x4 times over the quad, listed with its lines locked both ways
+		// and every turn allowed, turns some repeats; switched off it draws exactly as before.
+		{
+			const unsigned char flat[4] = { 128, 128, 0, 0 }, quad2[16] = { 250, 0, 0, 254, 0, 250, 0, 254, 0, 0, 250, 254, 250, 250, 250, 254 };
+			const float uvs[4][2] = { { 0, 0 }, { 4, 0 }, { 4, 4 }, { 0, 4 } };
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, quad2);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+			glTexCoordPointer(2, GL_FLOAT, 0, uvs);
+			unsigned char plain[128 * 128 * 4] = {};
+			drawRelief();
+			memcpy(plain, px, sizeof(plain));
+			const float key[4] = { 0, 255, 0, 0 }, info[4] = { 0, 0, 1, 1 };
+			memcpy(gAtKey, key, sizeof(key));
+			memcpy(gAtInfo, info, sizeof(info));
+			gAtCount = 1;
+			const bool turned = drawRelief() && maxDiff(plain) > 100;
+			gAntiTile = false;
+			const bool off = drawRelief() && maxDiff(plain) == 0;
+			gAntiTile = true;
+			gAtCount = 0;
+			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+			check(turned && off && glGetError() == GL_NO_ERROR,
+				"Building anti-tiling: a listed texture's repeats turn; SetAntiTile(0) draws exactly as before");
+		}
+
 		// Elevator (shape) batches: GL-lit base MODULATE plus the engine's DECAL haze layer on unit 1. The shape
 		// program keeps fixed-function vertex lighting, so an engine texture matches stock; a swapped one gets relief.
 		glfn.glActiveTexture(GL_TEXTURE7);

@@ -68,6 +68,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -288,6 +289,8 @@ typedef void(APIENTRY* PFNGLUNIFORM1FPROC)(GLint, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM1IPROC)(GLint, GLint);
 typedef void(APIENTRY* PFNGLUNIFORM2FPROC)(GLint, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM3FPROC)(GLint, GLfloat, GLfloat, GLfloat);
+typedef void(APIENTRY* PFNGLUNIFORM4FVPROC)(GLint, GLsizei, const GLfloat*);
+typedef void(APIENTRY* PFNGLUNIFORMMATRIX4FVPROC)(GLint, GLsizei, GLboolean, const GLfloat*);
 typedef void(APIENTRY* PFNGLACTIVETEXTUREPROC)(GLenum);
 typedef void(APIENTRY* PFNGLBINDSAMPLERPROC)(GLuint, GLuint);
 typedef void(APIENTRY* PFNGLBLENDFUNCSEPARATEPROC)(GLenum, GLenum, GLenum, GLenum);
@@ -335,6 +338,8 @@ struct GLFuncs {
 	PFNGLUNIFORM1IPROC glUniform1i;
 	PFNGLUNIFORM2FPROC glUniform2f;
 	PFNGLUNIFORM3FPROC glUniform3f;
+	PFNGLUNIFORM4FVPROC glUniform4fv;             // optional: building anti-tiling
+	PFNGLUNIFORMMATRIX4FVPROC glUniformMatrix4fv; // optional: building anti-tiling
 	PFNGLACTIVETEXTUREPROC glActiveTexture;
 	PFNGLBINDSAMPLERPROC glBindSampler;
 	PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate;
@@ -412,6 +417,8 @@ static bool loadGLFuncs() {
 	LOAD_GL(glUniform1i, PFNGLUNIFORM1IPROC);
 	LOAD_GL(glUniform2f, PFNGLUNIFORM2FPROC);
 	LOAD_GL(glUniform3f, PFNGLUNIFORM3FPROC);
+	LOAD_GL(glUniform4fv, PFNGLUNIFORM4FVPROC);
+	LOAD_GL(glUniformMatrix4fv, PFNGLUNIFORMMATRIX4FVPROC);
 	LOAD_GL(glActiveTexture, PFNGLACTIVETEXTUREPROC);
 	LOAD_GL(glBindSampler, PFNGLBINDSAMPLERPROC);
 	LOAD_GL(glBlendFuncSeparate, PFNGLBLENDFUNCSEPARATEPROC);
@@ -2095,13 +2102,19 @@ static const char* STRUCT_VERT_SRC =
 "#version 330 compatibility\n"
 "uniform float uHazeDist;\n"
 "uniform float uVisDist;\n"
+"uniform mat4 uWorldView;\n" // the world view matrix as the building's draw began, for anti-tiling
 "out vec2 vBaseUv;\n"
 "out vec2 vLightUv;\n"
 "out float vVis;\n"
+"out vec3 vWorld;\n"
+"flat out vec3 vOrigin;\n"
 "void main() {\n"
 "    gl_Position = ftransform();\n" // depth-identical to fixed-function passes
 "    vBaseUv = gl_MultiTexCoord0.xy;\n"
 "    vLightUv = gl_MultiTexCoord1.xy;\n"
+"    mat4 toWorld = inverse(uWorldView) * gl_ModelViewMatrix;\n"
+"    vWorld = (toWorld * vec4(gl_Vertex.xyz, 1.0)).xyz;\n"
+"    vOrigin = toWorld[3].xyz;\n" // where this copy of the building stands
 "    float d = length((gl_ModelViewMatrix * vec4(gl_Vertex.xyz, 1.0)).xyz);\n"
 "    float u = clamp((uVisDist - d) / (uVisDist - uHazeDist), 0.0, 1.0);\n"
 "    vVis = u * u;\n"
@@ -2120,18 +2133,107 @@ static const char* STRUCT_FRAG_SRC =
 "uniform float uSkyWeight;\n"
 "uniform vec2 uViewportOrigin;\n"
 "uniform vec2 uViewportSize;\n"
+// Anti-tiling, ported from the DTS Skinner's T1 Maps preview (viewer.js ANTI_TILE_MAP) for the masters in
+// antitile.csv. Per entry: uAtKey = (relief layer, turns), uAtInfo = (frame x, y, lock x, y).
+"uniform int uAtCount;\n"
+"uniform vec4 uAtKey[16];\n"
+"uniform vec4 uAtInfo[16];\n"
 "in vec2 vBaseUv;\n"
 "in vec2 vLightUv;\n"
 "in float vVis;\n"
+"in vec3 vWorld;\n"
+"flat in vec3 vOrigin;\n"
 "out vec4 fragColor;\n"
+"float atHash(vec2 p) {\n"
+"    uvec2 q = uvec2(ivec2(floor(p)) + 65536);\n"
+"    uint h = (q.x * 1597334677u) ^ (q.y * 3812015801u);\n"
+"    h = (h ^ (h >> 16u)) * 2246822519u;\n"
+"    return float(h ^ (h >> 13u)) / 4294967295.0;\n"
+"}\n"
+"float atHash3(vec3 p) { return atHash(p.xy + 1013.0 * p.z); }\n"
+"float atNoise(vec3 p) {\n"
+"    vec3 i = floor(p), f = fract(p);\n"
+"    f = f * f * (3.0 - 2.0 * f);\n"
+"    vec2 e = vec2(1.0, 0.0);\n"
+"    return mix(mix(mix(atHash3(i), atHash3(i + e.xyy), f.x), mix(atHash3(i + e.yxy), atHash3(i + e.xxy), f.x), f.y),\n"
+"               mix(mix(atHash3(i + e.yyx), atHash3(i + e.xyx), f.x), mix(atHash3(i + e.yxx), atHash3(i + e.xxx), f.x), f.y), f.z);\n"
+"}\n"
+// One of the 8 turns and mirrors of a square, k = 0..7, numbered in GL's t-down texture space (antitile.csv's turns too).
+"mat2 atTurn(float k) {\n"
+"    float q = mod(k, 4.0);\n"
+"    mat2 m = q == 1.0 ? mat2(0, 1, -1, 0) : q == 2.0 ? mat2(-1, 0, 0, -1) : q == 3.0 ? mat2(0, -1, 1, 0) : mat2(1, 0, 0, 1);\n"
+"    return k >= 4.0 ? mat2(-1, 0, 0, 1) * m : m;\n"
+"}\n"
+"mat2 atAllowedTurn(float h, uint bits) {\n"
+"    int count = 0;\n" // GLSL 3.30 has no bitCount
+"    for (int i = 0; i < 8; i++) count += int((bits >> uint(i)) & 1u);\n"
+"    int pick = int(h * float(count));\n"
+"    float k = 0.0;\n"
+"    for (int i = 0; i < 8; i++) if (((bits >> uint(i)) & 1u) == 1u && pick-- == 0) k = float(i);\n"
+"    return atTurn(k);\n"
+"}\n"
+// Relief sampled through m: its slope turns with the picture.
+"vec4 atRelief(vec2 uv, float layer, mat2 m, vec2 dx, vec2 dy) {\n"
+"    vec4 r = textureGrad(uRelief, vec3(uv, layer), m * dx, m * dy);\n"
+"    r.rg = transpose(m) * (r.rg * 2.0 - 1.0) * 0.5 + 0.5;\n"
+"    return r;\n"
+"}\n"
+// A panel (frame > 0) keeps the original across its frame band; inside, each repeat shows the texture turned or
+// mirrored. A texture locked both ways turns each repeat only where its lines stay (turns). A plain texture blends
+// two samples shifted by a slow noise over world position, along the axes that are not locked.
+"void antiTile(int e, float layer, inout vec4 base, inout vec4 rel, vec2 dx, vec2 dy, vec3 wx, vec3 wy) {\n"
+"    vec2 frame = uAtInfo[e].xy, lock = uAtInfo[e].zw;\n"
+"    uint turns = uint(uAtKey[e].y);\n"
+"    bool fixedLines = lock.x + lock.y > 1.5;\n"
+"    if (frame.x > 0.0 || fixedLines) {\n"
+"        vec2 cell = floor(vBaseUv), f = vBaseUv - cell;\n"
+"        float h = atHash(cell + 17.0 + 7.0 * floor(vOrigin.xy) + floor(vOrigin.z)), k = floor(h * 8.0);\n"
+"        if (abs(frame.x - frame.y) > 0.0001) k = 2.0 * floor(k * 0.5);\n" // not square: no quarter turns
+"        mat2 m = atTurn(k);\n"
+"        if (fixedLines) m = atAllowedTurn(h, turns);\n"
+"        else if (lock.x + lock.y > 0.5) m = mod(k, 2.0) == 0.0 ? mat2(1, 0, 0, 1) : lock.y > 0.5 ? mat2(-1, 0, 0, 1) : mat2(1, 0, 0, -1);\n"
+"        vec2 uv = cell + 0.5 + m * (f - 0.5);\n"
+"        vec2 edge = min(f, 1.0 - f) / max(frame, 1e-6);\n"
+"        float t = frame.x > 0.0 ? smoothstep(1.0, 1.6, min(edge.x, edge.y)) : 1.0;\n"
+"        base.rgb = mix(base.rgb, textureGrad(uBase, uv, m * dx, m * dy).rgb, t);\n"
+"        rel = mix(rel, atRelief(uv, layer, m, dx, dy), t);\n"
+"        return;\n"
+"    }\n"
+"    vec2 free = 1.0 - lock;\n"
+"    float tiles = sqrt(abs(dx.x * dy.y - dx.y * dy.x) / max(length(cross(wx, wy)), 1e-12));\n" // tiles per world unit
+"    float l = atNoise(vWorld * tiles * 1.4) * 8.0, ia = floor(l), f = fract(l);\n" // patches about half a tile across
+"    bool turn = lock.x + lock.y < 0.5;\n"
+"    vec4 s[2], r[2];\n"
+"    for (int i = 0; i < 2; i++) {\n"
+"        float n = ia + float(i);\n"
+"        mat2 m = turn ? atAllowedTurn(atHash(vec2(n, 91.0)), turns) : mat2(1, 0, 0, 1);\n"
+"        vec2 uv = m * vBaseUv + sin(vec2(3.0, 7.0) * n) * free;\n"
+"        s[i] = textureGrad(uBase, uv, m * dx, m * dy);\n"
+"        r[i] = atRelief(uv, layer, m, dx, dy);\n"
+"    }\n"
+"    vec3 d = s[0].rgb - s[1].rgb;\n"
+"    float w = smoothstep(0.35, 0.65, f - 0.1 * (d.r + d.g + d.b));\n"
+// A blend of two unrelated samples is flatter than either: rescale its difference from the mean colour.
+"    vec3 mean = textureLod(uBase, vBaseUv, 16.0).rgb;\n"
+"    float gain = turn ? inversesqrt(w * w + (1.0 - w) * (1.0 - w)) : 1.0;\n"
+"    base.rgb = clamp(mean + (mix(s[0].rgb, s[1].rgb, w) - mean) * gain, 0.0, 1.0);\n"
+"    rel = mix(r[0], r[1], w);\n"
+"}\n"
 "void main() {\n"
 "    vec4 base = texture(uBase, vBaseUv);\n"
+"    vec2 dx = dFdx(vBaseUv), dy = dFdy(vBaseUv);\n"
+"    vec3 wx = dFdx(vWorld), wy = dFdy(vWorld);\n"
 "    vec4 light = texture(uLight, vLightUv);\n"
-"    vec4 col = base * light;\n"
 "    float vis = clamp(vVis, 0.0, 1.0);\n"
 "    // A swapped building texture carries alpha 254 - layer; the engine's own textures are opaque (255).\n"
-"    if (uReliefStrength + uGlowStrength > 0.0 && base.a < 254.5 / 255.0) {\n"
-"        vec4 r = texture(uRelief, vec3(vBaseUv, floor(254.5 - base.a * 255.0)));\n"
+"    float layer = floor(254.5 - base.a * 255.0);\n"
+"    vec4 r = vec4(0.5, 0.5, 0.0, 0.0);\n"
+"    bool swapped = base.a < 254.5 / 255.0;\n"
+"    if (swapped && uReliefStrength + uGlowStrength > 0.0) r = texture(uRelief, vec3(vBaseUv, layer));\n"
+"    for (int i = 0; i < uAtCount && swapped; i++)\n"
+"        if (uAtKey[i].x == layer) { antiTile(i, layer, base, r, dx, dy, wx, wy); break; }\n"
+"    vec4 col = base * light;\n"
+"    if (uReliefStrength + uGlowStrength > 0.0 && swapped) {\n"
 "        vec2 g = r.rg * 2.0 - 1.0;\n"
 "        // Glow core: the painted light at full brightness, keeping the lightmap's colour (white diffusers are\n"
 "        // tinted red or cyan by it); where the lightmap is nearly black, the light's own colour.\n"
@@ -2200,6 +2302,10 @@ static GLint gLocStructVpSize = -1;
 static GLint gLocStructReliefStrength = -1;
 static GLint gLocStructGlowStrength = -1;
 static GLint gLocStructBldDebug = -1;
+static GLint gLocStructWorldView = -1, gLocStructAtCount = -1, gLocStructAtKey = -1, gLocStructAtInfo = -1;
+static bool gAntiTile = true;      // TangerineTrees::SetAntiTile
+static int gAtCount = 0;           // decoded masters from antitile.csv that hold a relief layer (at most 16)
+static float gAtKey[16 * 4], gAtInfo[16 * 4];
 static bool gBldDebug = false;     // TangerineTrees::SetBuildingDebug
 static GLuint gBldReliefTex = 0;   // TEX_ID_BLDRELIEF once uploaded
 static float gBldRelief = 1.0f;    // TangerineTrees::SetBuildingRelief
@@ -2633,6 +2739,10 @@ static bool ensureGLReady() {
 		gLocStructReliefStrength = glfn.glGetUniformLocation(gStructProg, "uReliefStrength");
 		gLocStructGlowStrength = glfn.glGetUniformLocation(gStructProg, "uGlowStrength");
 		gLocStructBldDebug = glfn.glGetUniformLocation(gStructProg, "uBldDebug");
+		gLocStructWorldView = glfn.glGetUniformLocation(gStructProg, "uWorldView");
+		gLocStructAtCount = glfn.glGetUniformLocation(gStructProg, "uAtCount");
+		gLocStructAtKey = glfn.glGetUniformLocation(gStructProg, "uAtKey");
+		gLocStructAtInfo = glfn.glGetUniformLocation(gStructProg, "uAtInfo");
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		glfn.glUseProgram(gStructProg);
@@ -4395,7 +4505,8 @@ struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool reli
 // shape: one shape (elevator) batch with gShapeProg instead; hazed: the batch carries the engine's haze layer.
 static bool beginStructureFog(const char* surface, StructFogState& st, bool fogSync = true, bool relief = false,
 	bool shape = false, bool hazed = false) {
-	relief = relief && gBldReliefTex && (gBldRelief > 0.0f || (gBldGlow > 0.0f && !shape));
+	const bool antiTile = !shape && gAntiTile && gAtCount > 0 && glfn.glUniform4fv && glfn.glUniformMatrix4fv;
+	relief = relief && gBldReliefTex && (gBldRelief > 0.0f || (gBldGlow > 0.0f && !shape) || antiTile);
 	if (!gGlReady || !(shape ? gShapeProg : gStructProg) || wglGetCurrentContext() != gLastContext) return false;
 	const float hazeDist = *(const float*)(surface + 0x28);
 	const float visDist = *(const float*)(surface + 0x2c);
@@ -4454,6 +4565,14 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
 	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
 	glfn.glUniform1f(gLocStructBldDebug, gBldDebug ? 1.0f : 0.0f);
+	glfn.glUniform1i(gLocStructAtCount, relief && antiTile ? gAtCount : 0);
+	if (relief && antiTile) {
+		float view[16]; // the world view matrix: the engine sets each building's own transform inside its draw
+		glGetFloatv(GL_MODELVIEW_MATRIX, view);
+		glfn.glUniformMatrix4fv(gLocStructWorldView, 1, GL_FALSE, view);
+		glfn.glUniform4fv(gLocStructAtKey, gAtCount, gAtKey);
+		glfn.glUniform4fv(gLocStructAtInfo, gAtCount, gAtInfo);
+	}
 	glfn.glUniform2f(gLocStructVpOrigin, (float)vp[0], (float)vp[1]);
 	glfn.glUniform2f(gLocStructVpSize, (float)vp[2], (float)vp[3]);
 	return true;
@@ -4502,6 +4621,8 @@ struct BldMaster {
 	std::vector<uint8_t> relief;            // BLD_RELIEF square, RGBA: RG = brightness slope, as height
 	int layer = -1;                         // its layer in TEX_ID_BLDRELIEF
 	bool glow = false;                      // relief BA hold a glow mask
+	bool antiTile = false;                  // listed in antitile.csv: frame x, y, lock x, y, turns in at
+	float at[5] = {};
 	bool requested = false;                 // queued or being decoded
 	bool failed = false;                    // its master did not decode: never asked for again
 };
@@ -4762,6 +4883,15 @@ static DWORD WINAPI buildingLoadWorker(LPVOID param) {
 
 static void loadBuildingMasters(BldLoad* job) {
 	WicSession wic;
+	// antitile.csv: name,frame_x,frame_y,lock_x,lock_y,turns (exported from the DTS Skinner's anti-tiling list).
+	std::map<std::string, std::array<float, 5>> antiTile;
+	if (FILE* fp = fopen((job->dir + "\\antitile.csv").c_str(), "r")) {
+		char line[256], name[96];
+		std::array<float, 5> v;
+		while (fgets(line, sizeof(line), fp))
+			if (sscanf(line, "%95[^,],%f,%f,%f,%f,%f", name, &v[0], &v[1], &v[2], &v[3], &v[4]) == 6) antiTile[name] = v;
+		fclose(fp);
+	}
 	WIN32_FIND_DATAA fd;
 	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
 	if (f != INVALID_HANDLE_VALUE) {
@@ -4778,6 +4908,8 @@ static void loadBuildingMasters(BldLoad* job) {
 					if (!decodeImageRgbaWic(wic, job->dir + "\\" + name + ".ref" + std::to_string(k) + ".png", extra)) break;
 					addBuildingRef(m, extra.rgba.data(), extra.w, extra.h);
 				}
+				auto at = antiTile.find(name);
+				if (at != antiTile.end()) { m.antiTile = true; std::copy(at->second.begin(), at->second.end(), m.at); }
 				job->out.push_back(std::move(m));
 				InterlockedIncrement(&job->decoded);
 			}
@@ -4994,6 +5126,14 @@ static void tickBuildings() {
 	pumpBuildingDecode();
 	if (!ensureGLReady()) return;
 	if (!gBldReliefFailed) gBldReliefFailed = !syncBuildingRelief(); // before any swap, which carries the layer
+	gAtCount = 0; // the anti-tiled masters by the relief layer their swapped textures' alpha names
+	for (const BldMaster& m : gBldMasters)
+		if (m.antiTile && m.layer >= 0 && gAtCount < 16) {
+			const float key[4] = { (float)m.layer, m.at[4], 0.0f, 0.0f }, info[4] = { m.at[0], m.at[1], m.at[2], m.at[3] };
+			std::copy(key, key + 4, gAtKey + gAtCount * 4);
+			std::copy(info, info + 4, gAtInfo + gAtCount * 4);
+			++gAtCount;
+		}
 	const GLuint* names = NULL;
 	int count = 0;
 	if (gBldMasters.empty() || !readTexCache(gBldSurface, names, count)) return;
@@ -5613,6 +5753,14 @@ static const char* __cdecl cmdSetFxaa(void*, int, int argc, const char** argv) {
 	return "True";
 }
 
+static const char* __cdecl cmdSetAntiTile(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gAntiTile = v != 0;
+	print("TangerineTrees: building anti-tiling = %s", gAntiTile ? "on" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdSetFacets(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
@@ -6065,6 +6213,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "atmofog") v = gAtmoFog;
 	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
 	else if (key == "fxaa") v = gFxaa ? 1.0f : 0.0f;
+	else if (key == "antitile") v = gAntiTile ? 1.0f : 0.0f;
 	else if (key == "facets") v = gFacetStrength;
 	else if (key == "polygrid") v = gPolyGridStrength;
 	else if (key == "picmip") v = gPicmip;
@@ -6116,6 +6265,7 @@ static void resetToDefaults() {
 	gAlpha = 0.55f;
 	gMist = true;
 	gFxaa = true;
+	gAntiTile = true;
 	gShowGrid = true;
 	gSkyClamp = false;
 	gSunDir[0] = -0.6124f;
@@ -6211,6 +6361,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	if (tryBool("worldhaze", gWorldHazeSync)) gHasSkyAvg = false;
 	tryBool("mist", gMist);
 	tryBool("fxaa", gFxaa);
+	tryBool("antitile", gAntiTile);
 	tryBool("grid", gShowGrid);
 
 	auto itSun = kv.find("sundir");
@@ -6298,6 +6449,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
+	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
@@ -6441,6 +6593,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetWorldHaze", cmdSetWorldHaze, 0);
 	addCommand(console, 0, "TangerineTrees::SetMist", cmdSetMist, 0);
 	addCommand(console, 0, "TangerineTrees::SetFxaa", cmdSetFxaa, 0);
+	addCommand(console, 0, "TangerineTrees::SetAntiTile", cmdSetAntiTile, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
