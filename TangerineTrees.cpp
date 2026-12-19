@@ -2243,7 +2243,11 @@ static const char* STRUCT_FRAG_SRC =
 "    atBlend(e, oc + 1.0, layer, dx, dy, c1, r1);\n"
 "    base.rgb = mix(c0, c1, o - oc);\n"
 "    rel = mix(r0, r1, o - oc);\n"
-"}\n"
+"}\n";
+
+// Building lighting shared by walls (after STRUCT_FRAG_SRC) and elevators (after SHAPE_FRAG_SRC). It reads vEye, the
+// eye-space position, and the uniforms uReliefStrength, uSunEye, uUpEye, uSunReal, uShine, uSkyTex and uSkyWeight.
+static const char* BLD_LIGHT_SRC =
 // Relief lit through the wall's own normal: the relief's height slope g (per texel, along u and v) tilts the face normal
 // along the texture's directions on the wall, and the light changes by how much more or less the tilted normal faces the
 // sun and the sky than the flat wall did. The engine's lightmap already holds the flat wall's light, so only the change
@@ -2292,7 +2296,9 @@ static const char* STRUCT_FRAG_SRC =
 "    vec3 sky = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
 "    s += step(0.001, uSkyWeight) * metal * (1.0 - rough) * smoothstep(-0.2, 0.4, dot(R, uUpEye)) * Fv * sky * light;\n"
 "    return min(uShine * s, vec3(1.0));\n"
-"}\n"
+"}\n";
+
+static const char* STRUCT_MAIN_SRC =
 "void main() {\n"
 "    vec4 base = texture(uBase, vBaseUv);\n"
 "    vec2 dx = dFdx(vBaseUv), dy = dFdy(vBaseUv);\n"
@@ -2350,6 +2356,8 @@ static const char* STRUCT_FRAG_SRC =
 
 // Shape (elevator) pass: fragment stage only, so the engine's fixed-function lighting still lights the vertices. Unit 0:
 // base MODULATE by that colour; unit 1: the engine's haze layer, DECAL. With relief 0 and no sky it is the stock draw.
+// Relief and shine as on walls (BLD_LIGHT_SRC), with the vertex colour where walls use the lightmap. With no vertex
+// stage there is no eye position to interpolate, so it is rebuilt from the pixel's depth through the projection.
 static const char* SHAPE_FRAG_SRC =
 "#version 330 compatibility\n"
 "uniform sampler2D uBase;\n"
@@ -2362,26 +2370,58 @@ static const char* SHAPE_FRAG_SRC =
 "uniform float uSkyWeight;\n"
 "uniform vec2 uViewportOrigin;\n"
 "uniform vec2 uViewportSize;\n"
+"uniform vec3 uSunEye;\n"
+"uniform vec3 uUpEye;\n"
+"uniform float uSunOn;\n"
+"uniform float uSunReal;\n"
+"uniform float uShine;\n"
+"uniform vec4 uMat[64];\n"
 "out vec4 fragColor;\n"
+"vec3 vEye;\n";
+
+static const char* SHAPE_MAIN_SRC =
 "void main() {\n"
-"    vec4 base = texture(uBase, gl_TexCoord[0].xy);\n"
+"    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
+"    float zn = (2.0 * gl_FragCoord.z - gl_DepthRange.near - gl_DepthRange.far) / gl_DepthRange.diff;\n"
+"    vec4 e = gl_ProjectionMatrixInverse * vec4(uv * 2.0 - 1.0, zn, 1.0);\n"
+"    vEye = e.xyz / e.w;\n"
+"    vec2 tc = gl_TexCoord[0].xy;\n"
+"    vec2 dx = dFdx(tc), dy = dFdy(tc);\n"
+"    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
+"    vec4 base = texture(uBase, tc);\n"
 "    vec4 col = base * gl_Color;\n"
 "    vec4 haze = uHasHaze > 0.5 ? texture(uHaze, gl_TexCoord[1].xy) : vec4(0.0);\n"
+"    float shade = 1.0;\n"
+"    vec3 glint = vec3(0.0);\n"
 "    if (uReliefStrength > 0.0 && base.a < 254.5 / 255.0) {\n"
-"        vec2 g = texture(uRelief, vec3(gl_TexCoord[0].xy, floor(254.5 - base.a * 255.0))).rg * 2.0 - 1.0;\n"
-"        col.rgb *= clamp(1.0 + uReliefStrength * 0.7071 * (g.x + g.y), 0.5, 1.5);\n"
+"        float layer = floor(254.5 - base.a * 255.0);\n"
+"        vec2 g = texture(uRelief, vec3(tc, layer)).rg * 2.0 - 1.0;\n"
+"        float lmax = max(gl_Color.r, max(gl_Color.g, gl_Color.b));\n"
+"        vec3 N, nb;\n"
+"        bool faced = uSunOn > 0.5 && reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
+"        shade = clamp(faced ? sunShade(N, nb, lmax) : uSunOn > 0.5 ? 1.0 : 1.0 + uReliefStrength * 0.7071 * (g.x + g.y),\n"
+"            0.5, 1.5);\n"
+"        col.rgb *= shade;\n"
+"        int li = int(layer);\n"
+"        float code = li < 254 ? uMat[li >> 2][li & 3] : 0.0;\n"
+"        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, gl_Color.rgb, lmax, N, nb); col.rgb += glint; }\n"
 "    }\n"
 "    float w = smoothstep(0.80, 0.99, haze.a) * uSkyWeight;\n"
-"    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
 "    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
 "    fragColor = vec4(mix(col.rgb, mix(haze.rgb, sky, w), haze.a), col.a);\n"
-"    if (uBldDebug > 0.5)\n"
+"    if (uBldDebug > 2.5)\n"
+"        fragColor.rgb = glint;\n"
+"    else if (uBldDebug > 1.5)\n"
+"        fragColor.rgb = vec3(0.5 * shade);\n"
+"    else if (uBldDebug > 0.5)\n"
 "        fragColor.rgb = mix(fragColor.rgb, base.a < 254.5 / 255.0 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0), 0.4);\n"
 "}\n";
 
 static GLuint gShapeProg = 0;
 static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = -1, gLocShapeRelief = -1,
-	gLocShapeDebug = -1, gLocShapeHasHaze = -1;
+	gLocShapeDebug = -1, gLocShapeHasHaze = -1, gLocShapeSunEye = -1, gLocShapeUpEye = -1, gLocShapeSunOn = -1,
+	gLocShapeSunReal = -1, gLocShapeShine = -1, gLocShapeMat = -1;
+static unsigned gShapeMatUploaded = 0; // gMatCode is in the shape program when it matches gMatVersion
 static GLuint gStructProg = 0;
 static GLint gLocStructHazeDist = -1;
 static GLint gLocStructVisDist = -1;
@@ -2589,10 +2629,12 @@ static uint32_t quickHashMatMap(const uint8_t* data, size_t len) {
 	return h;
 }
 
-static GLuint compileShader(GLenum type, const char* src) {
+// src2, src3: further parts appended to src (shared GLSL), in order.
+static GLuint compileShader(GLenum type, const char* src, const char* src2 = NULL, const char* src3 = NULL) {
 	GLuint sh = glfn.glCreateShader(type);
 	if (!sh) return 0;
-	glfn.glShaderSource(sh, 1, &src, NULL);
+	const char* parts[3] = { src, src2, src3 };
+	glfn.glShaderSource(sh, src3 ? 3 : src2 ? 2 : 1, parts, NULL);
 	glfn.glCompileShader(sh);
 	GLint ok = 0;
 	glfn.glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
@@ -2608,10 +2650,10 @@ static GLuint compileShader(GLenum type, const char* src) {
 }
 
 // vsrc NULL: fragment stage only, the vertices keep fixed-function processing (lighting).
-static GLuint buildProgram(const char* vsrc, const char* fsrc) {
+static GLuint buildProgram(const char* vsrc, const char* fsrc, const char* fsrc2 = NULL, const char* fsrc3 = NULL) {
 	GLuint vs = vsrc ? compileShader(GL_VERTEX_SHADER, vsrc) : 0;
 	if (vsrc && !vs) return 0;
-	GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc);
+	GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc, fsrc2, fsrc3);
 	if (!fs) {
 		if (vs) glfn.glDeleteShader(vs);
 		return 0;
@@ -2865,7 +2907,7 @@ static bool ensureGLReady() {
 	gLocSceneTex = glfn.glGetUniformLocation(gTerrainProg, "uSceneTex");
 
 	// Optional: if this fails to build, structures simply keep the stock fog path.
-	gStructProg = buildProgram(STRUCT_VERT_SRC, STRUCT_FRAG_SRC);
+	gStructProg = buildProgram(STRUCT_VERT_SRC, STRUCT_FRAG_SRC, BLD_LIGHT_SRC, STRUCT_MAIN_SRC);
 	if (gStructProg) {
 		gLocStructHazeDist = glfn.glGetUniformLocation(gStructProg, "uHazeDist");
 		gLocStructVisDist = glfn.glGetUniformLocation(gStructProg, "uVisDist");
@@ -2897,7 +2939,7 @@ static bool ensureGLReady() {
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uRelief"), 7);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
-	gShapeProg = buildProgram(NULL, SHAPE_FRAG_SRC);
+	gShapeProg = buildProgram(NULL, SHAPE_FRAG_SRC, BLD_LIGHT_SRC, SHAPE_MAIN_SRC);
 	if (gShapeProg) {
 		gLocShapeSkyWeight = glfn.glGetUniformLocation(gShapeProg, "uSkyWeight");
 		gLocShapeVpOrigin = glfn.glGetUniformLocation(gShapeProg, "uViewportOrigin");
@@ -2905,6 +2947,12 @@ static bool ensureGLReady() {
 		gLocShapeRelief = glfn.glGetUniformLocation(gShapeProg, "uReliefStrength");
 		gLocShapeDebug = glfn.glGetUniformLocation(gShapeProg, "uBldDebug");
 		gLocShapeHasHaze = glfn.glGetUniformLocation(gShapeProg, "uHasHaze");
+		gLocShapeSunEye = glfn.glGetUniformLocation(gShapeProg, "uSunEye");
+		gLocShapeUpEye = glfn.glGetUniformLocation(gShapeProg, "uUpEye");
+		gLocShapeSunOn = glfn.glGetUniformLocation(gShapeProg, "uSunOn");
+		gLocShapeSunReal = glfn.glGetUniformLocation(gShapeProg, "uSunReal");
+		gLocShapeShine = glfn.glGetUniformLocation(gShapeProg, "uShine");
+		gLocShapeMat = glfn.glGetUniformLocation(gShapeProg, "uMat");
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		glfn.glUseProgram(gShapeProg);
@@ -4958,24 +5006,6 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glActiveTexture((GLenum)active);
 
 	const float k = 1.0f - (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
-	if (shape) {
-		glfn.glUseProgram(gShapeProg);
-		glfn.glUniform1f(gLocShapeSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f);
-		glfn.glUniform1f(gLocShapeRelief, relief ? gBldRelief : 0.0f);
-		glfn.glUniform1f(gLocShapeDebug, gBldDebug == 1 ? 1.0f : 0.0f);
-		glfn.glUniform1f(gLocShapeHasHaze, hazed ? 1.0f : 0.0f);
-		glfn.glUniform2f(gLocShapeVpOrigin, (float)vp[0], (float)vp[1]);
-		glfn.glUniform2f(gLocShapeVpSize, (float)vp[2], (float)vp[3]);
-		return true;
-	}
-	glfn.glUseProgram(gStructProg);
-	glfn.glUniform1f(gLocStructHazeDist, hazeDist);
-	glfn.glUniform1f(gLocStructVisDist, visDist);
-	glfn.glUniform3f(gLocStructHazeColor, haze[0], haze[1], haze[2]);
-	glfn.glUniform1f(gLocStructSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f); // same blend as the terrain's far layer
-	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
-	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
-	glfn.glUniform1f(gLocStructBldDebug, (float)gBldDebug);
 	// Sun-facing relief: the map's sun (else the terrain's fixed one) and world up, turned into the camera's space.
 	const bool sunOn = relief && gBldNormals && gViewTick.QuadPart && gSkySnapFreq.QuadPart > 0 &&
 		(now.QuadPart - gViewTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart;
@@ -4989,6 +5019,36 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 			sunReal = true;
 		}
 	}
+	const float* r = gViewRot;
+	const float sunEye[3] = { r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
+		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2] };
+	if (shape) {
+		glfn.glUseProgram(gShapeProg);
+		glfn.glUniform1f(gLocShapeSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f);
+		glfn.glUniform1f(gLocShapeRelief, relief ? gBldRelief : 0.0f);
+		glfn.glUniform1f(gLocShapeDebug, (float)gBldDebug);
+		glfn.glUniform1f(gLocShapeHasHaze, hazed ? 1.0f : 0.0f);
+		glfn.glUniform2f(gLocShapeVpOrigin, (float)vp[0], (float)vp[1]);
+		glfn.glUniform2f(gLocShapeVpSize, (float)vp[2], (float)vp[3]);
+		glfn.glUniform3f(gLocShapeSunEye, sunEye[0], sunEye[1], sunEye[2]);
+		glfn.glUniform3f(gLocShapeUpEye, r[6], r[7], r[8]);
+		glfn.glUniform1f(gLocShapeSunOn, sunOn ? 1.0f : 0.0f);
+		glfn.glUniform1f(gLocShapeSunReal, sunReal ? 1.0f : 0.0f);
+		glfn.glUniform1f(gLocShapeShine, gBldShine);
+		if (gShapeMatUploaded != gMatVersion) {
+			glfn.glUniform4fv(gLocShapeMat, 64, gMatCode);
+			gShapeMatUploaded = gMatVersion;
+		}
+		return true;
+	}
+	glfn.glUseProgram(gStructProg);
+	glfn.glUniform1f(gLocStructHazeDist, hazeDist);
+	glfn.glUniform1f(gLocStructVisDist, visDist);
+	glfn.glUniform3f(gLocStructHazeColor, haze[0], haze[1], haze[2]);
+	glfn.glUniform1f(gLocStructSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f); // same blend as the terrain's far layer
+	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
+	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
+	glfn.glUniform1f(gLocStructBldDebug, (float)gBldDebug);
 	glfn.glUniform1f(gLocStructSunReal, sunReal ? 1.0f : 0.0f);
 	glfn.glUniform1f(gLocStructShine, gBldShine);
 	// Bloom mark only where alpha is written as is. The state here is what the previous draw left: the engine sets
@@ -5000,9 +5060,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 		glfn.glUniform4fv(gLocStructMat, 64, gMatCode);
 		gMatUploaded = gMatVersion;
 	}
-	const float* r = gViewRot;
-	glfn.glUniform3f(gLocStructSunEye, r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
-		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2]);
+	glfn.glUniform3f(gLocStructSunEye, sunEye[0], sunEye[1], sunEye[2]);
 	glfn.glUniform3f(gLocStructUpEye, r[6], r[7], r[8]);
 	glfn.glUniform1f(gLocStructSunOn, sunOn ? 1.0f : 0.0f);
 	glfn.glUniform1i(gLocStructAtCount, relief && antiTile ? gAtCount : 0);

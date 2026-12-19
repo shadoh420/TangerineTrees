@@ -1003,13 +1003,15 @@ static void testOpenGL() {
 			const float id[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 			memcpy(gViewRot, id, sizeof(id));
 			// Pixel (32, 64) of the wall (u along x, v along y), lit by a sun from direction (sunX, sunY) at 45 degrees.
-			auto shadeAt = [&](float sunX, bool uAlongX, float sunY = 0.0f) {
+			// shape: the same wall through the elevator program, lit by its white vertex colour instead of a lightmap.
+			auto shadeAt = [&](float sunX, bool uAlongX, float sunY = 0.0f, bool shape = false) {
 				const float s = 0.70710678f;
 				testShadowDir[0] = -sunX * s; testShadowDir[1] = -sunY * s; testShadowDir[2] = -s; // away from the sun
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
-				if (!beginStructureFog(surf, st, true, true)) return -1.0f;
+				if (!beginStructureFog(surf, st, true, true, shape)) return -1.0f;
 				glDisableClientState(GL_VERTEX_ARRAY);
+				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 				glBegin(GL_QUADS);
 				for (int i = 0; i < 4; ++i) {
 					glTexCoord2f(uAlongX ? verts[i][0] / 64.0f : 1.0f - verts[i][0] / 64.0f, verts[i][1] / 64.0f);
@@ -1023,6 +1025,15 @@ static void testOpenGL() {
 			};
 			const float fromMinusU = shadeAt(-1.0f, true), fromPlusU = shadeAt(1.0f, true);
 			const float flippedMinus = shadeAt(-1.0f, false), flippedPlus = shadeAt(1.0f, false);
+			// Elevators: no vertex shader (the engine's own lighting colours the vertices), so the program rebuilds the
+			// eye position from the depth; the factors must match the wall's.
+			const float shapeMinusU = shadeAt(-1.0f, true, 0.0f, true), shapePlusU = shadeAt(1.0f, true, 0.0f, true);
+			const float shapeFlipMinus = shadeAt(-1.0f, false, 0.0f, true), shapeFlipPlus = shadeAt(1.0f, false, 0.0f, true);
+			printf("  elevator sun-facing relief: sun from -u x%.3f, from +u x%.3f; u reversed x%.3f, x%.3f\n", shapeMinusU,
+				shapePlusU, shapeFlipMinus, shapeFlipPlus);
+			check(fabsf(shapeMinusU - 1.146f) < 0.02f && fabsf(shapePlusU - 0.5f) < 0.02f &&
+				fabsf(shapeFlipMinus - 0.5f) < 0.02f && fabsf(shapeFlipPlus - 1.146f) < 0.02f && glGetError() == GL_NO_ERROR,
+				"Elevator relief: lit by the map's sun through the shape's own normal, as a building wall");
 			gBldNormals = false;
 			const float topLeft = shadeAt(1.0f, true);
 			gBldNormals = true;
@@ -1052,11 +1063,12 @@ static void testOpenGL() {
 			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
 			glfn.glActiveTexture(GL_TEXTURE1);
 			int plainRed = -1, metalRed = -1, fallbackRed = -1;
-			auto drawFront = [&](int& red) {
+			auto drawFront = [&](int& red, bool shape = false) {
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
-				if (!beginStructureFog(surf, st, true, true)) return;
+				if (!beginStructureFog(surf, st, true, true, shape)) return;
 				glDisableClientState(GL_VERTEX_ARRAY);
+				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 				glBegin(GL_QUADS);
 				for (int i = 0; i < 4; ++i) {
 					glTexCoord2f(verts[i][0] / 64.0f, verts[i][1] / 64.0f);
@@ -1075,6 +1087,16 @@ static void testOpenGL() {
 			gMatCode[0] = 15.0f * 16.0f + 15.0f; // metal 1, roughness 1
 			++gMatVersion;
 			drawFront(metalRed);
+			int shapePlain = -1, shapeMetal = -1;
+			drawFront(shapeMetal, true);
+			gMatCode[0] = 0.0f;
+			++gMatVersion;
+			drawFront(shapePlain, true);
+			gMatCode[0] = 15.0f * 16.0f + 15.0f;
+			++gMatVersion;
+			printf("  elevator shine: red unlisted %d, metal %d\n", shapePlain, shapeMetal);
+			check(abs(shapePlain - 200) <= 1 && shapeMetal >= 245 && glGetError() == GL_NO_ERROR,
+				"Elevator shine: a listed metal catches the map's sun; unlisted, unchanged");
 			testShadows = 0;
 			drawFront(fallbackRed);
 			testShadows = 1;
