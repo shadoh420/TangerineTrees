@@ -1026,6 +1026,8 @@ static void testOpenGL() {
 				red = px[(64 * 128 + 32) * 4];
 			};
 			testShadowDir[0] = 0.0f; testShadowDir[1] = 0.0f; testShadowDir[2] = -1.0f; // the sun behind the camera
+			const float shineWas = gBldShine;
+			gBldShine = 1.0f; // full strength, so the highlight clips
 			drawFront(plainRed);
 			gMatCode[0] = 15.0f * 16.0f + 15.0f; // metal 1, roughness 1
 			++gMatVersion;
@@ -1033,6 +1035,7 @@ static void testOpenGL() {
 			testShadows = 0;
 			drawFront(fallbackRed);
 			testShadows = 1;
+			gBldShine = shineWas;
 			gMatCode[0] = 0.0f;
 			++gMatVersion;
 			gViewTick.QuadPart = 0; // the tests after this one light relief from the top left

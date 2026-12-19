@@ -2394,7 +2394,8 @@ static float gAtKey[16 * 4], gAtInfo[16 * 4];
 static int gBldDebug = 0;          // TangerineTrees::SetBuildingDebug: 1 swaps tinted, 2 the relief's light factor alone
 static bool gBldNormals = true;    // TangerineTrees::SetBuildingNormals: relief lit by the map's sun, 0 from the top left
 static GLint gLocStructSunEye = -1, gLocStructUpEye = -1, gLocStructSunOn = -1;
-static float gBldShine = 1.0f;     // TangerineTrees::SetBuildingShine: highlights and sky reflection from materials.csv
+static float gBldShine = 0.2f;     // TangerineTrees::SetBuildingShine: highlights and sky reflection from materials.csv
+                                   // (0.2: the user's choice in game; 1 was a bit too strong)
 static float gMatCode[256];        // per relief layer: metal * 16 + roughness (0 = no material)
 static unsigned gMatVersion = 1, gMatUploaded = 0; // gMatCode is in the structure program when they match
 static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1;
