@@ -4064,16 +4064,19 @@ static void uploadMapNormals(const void* block, int squareSize) {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 }
 
-// Terrain drop (TangerineTrees::SetTerrainDrop): where a building's floor lies exactly in the ground's plane, as at the
-// Raindance bridge's ends, stock Tribes lets rounding pick the winner per pixel and it flickers as the view turns. The
-// engine draws terrain in grid coordinates of thousands of metres under a large transform (camera surface slot 0x18:
-// glPushMatrix + glMultMatrixf, then slot 0x20 glPopMatrix), so its eye-space positions round by about 0.3 mm while a
-// building's small local coordinates barely round at all. Remaster mode lowers the world by this many metres while the
-// engine draws its terrain and the terrain pass colours it, which beats that rounding at every distance; a polygon
-// offset of a few depth steps beats the depth buffer's own steps, which grow with distance squared and pass a
-// centimetre seen from high up. Neither alone holds: the offset alone is far smaller than the rounding up close.
-static float gTerrainDrop = 0.01f;
-static const float kTerrainDropUnits = 4.0f;
+// Terrain drop (TangerineTrees::SetTerrainDrop): where the ground rises a little through a building's floor, the line
+// where they cross flickers as the view moves. At the Raindance bridge's south end (expbridge, deck at local z 0.5) the
+// full-detail ground pokes up to 14 cm through the deck over about 37 m² of shallow slope. 1.40's terrain heights shift by
+// a centimetre or two as the camera moves or turns (level of detail and its blending), which sweeps that crossing line
+// back and forth across the patch; 1.50 draws fixed full-detail terrain, so its line stays put. Remaster mode lowers the
+// world by this many metres while the engine draws its terrain and the terrain pass colours it, so the floor wins
+// wherever the ground overlaps it by less than that; a polygon offset of 8 depth steps covers the depth buffer's own
+// steps, which grow with distance squared and pass several centimetres seen from far away (4 still let a 14.5 cm ridge
+// through at 15 cm, seen from 80 m up 150 m away). The default clears the bridge's 14 cm; anything on the ground is
+// drawn that much above the visible ground, and far away the ground yields to what is buried about 8 steps under it.
+static const float kTerrainDropDefault = 0.15f;
+static float gTerrainDrop = kTerrainDropDefault;
+static const float kTerrainDropUnits = 8.0f;
 static float gTerrainUnitsNow = 0.0f; // depth steps the engine's terrain was pushed back this frame
 
 struct TerrainDrop {
@@ -6339,7 +6342,7 @@ static void resetToDefaults() {
 	gMist = true;
 	gFxaa = true;
 	gAntiTile = true;
-	gTerrainDrop = 0.01f;
+	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
 	gSkyClamp = false;
 	gSunDir[0] = -0.6124f;
@@ -6525,7 +6528,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
-	if (fabsf(gTerrainDrop - 0.01f) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
+	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);

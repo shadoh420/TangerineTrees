@@ -1530,10 +1530,12 @@ static void testOpenGL() {
 		glDeleteTextures(1, &sentinel);
 	}
 
-	// Terrain drop: a building floor at exactly the ground's height, drawn the way 1.40 draws them (camera matrix loaded,
-	// terrain in grid coordinates under a large transform, floor in local coordinates under its own; terrain first, both
-	// LEQUAL), with the view turning 0.02 degrees a frame at about the game's pixel size. Without the drop the ground
-	// shows through the floor in a pattern that changes every frame; with it, never. Matrices are restored after.
+	// Terrain drop: ground rising through a building floor as at the Raindance bridge's south end (measured from the map:
+	// up to 14 cm over a shallow patch), drawn the way 1.40 draws them (camera matrix loaded, terrain in grid coordinates
+	// under a large transform, floor in local coordinates under its own; terrain first, both LEQUAL). The ground is a
+	// ridge 14 cm above the floor along one grid line, falling to 14 cm below it one square away, its heights moving up to
+	// 5 mm a frame as 1.40's level of detail moves them, while the view turns 0.02 degrees a frame at about the game's
+	// pixel size. The old 1 cm drop still lets it through; the default never does. Matrices are restored after.
 	{
 		if (glfn.glUseProgram) glfn.glUseProgram(0);
 		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
@@ -1546,7 +1548,8 @@ static void testOpenGL() {
 		const float objMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -250.25f, 262.75f, 60.0f, 1 };
 		std::vector<uint8_t> img(128 * 128 * 4);
 		// Pixels of ground showing through the floor: per frame at most, and how many change from frame to frame.
-		auto shows = [&](double dist, double height, bool dropOn, int& changed) {
+		auto shows = [&](double dist, double height, float dropBy, int& changed) {
+			gTerrainDrop = dropBy;
 			const double eye[3] = { eyeXY[0], eyeXY[1], ground + height };
 			std::vector<uint8_t> last;
 			int worst = 0;
@@ -1577,17 +1580,22 @@ static void testOpenGL() {
 				glClearDepth(1.0);
 				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 				{
-					TerrainDrop drop(dropOn);
+					TerrainDrop drop(true);
 					glPushMatrix();
 					glMultMatrixf(terrainMat);
 					glColor3ub(255, 0, 0);
 					const float gx = (float)(floor((tx + 2700.0) / 8.0) * 8.0), gy = (float)(floor((ty + 2700.0) / 8.0) * 8.0);
 					glBegin(GL_TRIANGLES);
+					// Ridge along the target's grid line: +14 cm there, -14 cm one square away, moving up to 5 mm a frame.
+					auto hz = [&](int i, int j) {
+						return (float)(ground + (i == 0 ? 0.14 : -0.14 * abs(i)) + 0.005 * sin(f * 1.7 + i * 0.3 + j * 0.7));
+					};
 					for (int i = -50; i < 50; ++i)
 						for (int j = -50; j < 50; ++j) {
-							const float x0 = gx + 8.0f * i, y0 = gy + 8.0f * j, x1 = x0 + 8.0f, y1 = y0 + 8.0f, z = (float)ground;
-							glVertex3f(x0, y0, z); glVertex3f(x1, y0, z); glVertex3f(x1, y1, z);
-							glVertex3f(x0, y0, z); glVertex3f(x1, y1, z); glVertex3f(x0, y1, z);
+							const float x0 = gx + 8.0f * i, y0 = gy + 8.0f * j, x1 = x0 + 8.0f, y1 = y0 + 8.0f;
+							const float z00 = hz(i, j), z10 = hz(i + 1, j), z11 = hz(i + 1, j + 1), z01 = hz(i, j + 1);
+							glVertex3f(x0, y0, z00); glVertex3f(x1, y0, z10); glVertex3f(x1, y1, z11);
+							glVertex3f(x0, y0, z00); glVertex3f(x1, y1, z11); glVertex3f(x0, y1, z01);
 						}
 					glEnd();
 					glPopMatrix();
@@ -1597,8 +1605,13 @@ static void testOpenGL() {
 				glColor3ub(0, 255, 0);
 				const float lx = (float)(tx + 250.25), ly = (float)(ty - 262.75), lz = (float)(ground - 60.0);
 				glBegin(GL_TRIANGLES);
-				glVertex3f(lx - 400, ly - 400, lz); glVertex3f(lx + 400, ly - 400, lz); glVertex3f(lx + 400, ly + 400, lz);
-				glVertex3f(lx - 400, ly - 400, lz); glVertex3f(lx + 400, ly + 400, lz); glVertex3f(lx - 400, ly + 400, lz);
+				for (int i = -25; i < 25; ++i) // 16 m squares, the size of the bridge deck's own polygons
+					for (int j = -25; j < 25; ++j) {
+						// Each corner from its own index, so neighbouring squares share exact vertices and leave no cracks.
+						const float x0 = lx + 16.0f * i, y0 = ly + 16.0f * j, x1 = lx + 16.0f * (i + 1), y1 = ly + 16.0f * (j + 1);
+						glVertex3f(x0, y0, lz); glVertex3f(x1, y0, lz); glVertex3f(x1, y1, lz);
+						glVertex3f(x0, y0, lz); glVertex3f(x1, y1, lz); glVertex3f(x0, y1, lz);
+					}
 				glEnd();
 				glPopMatrix();
 				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
@@ -1614,15 +1627,18 @@ static void testOpenGL() {
 		// On foot at the bridge end, then flying high over it, out to the map's visible distance.
 		const double views[][2] = { { 1, 1.81 }, { 3, 1.81 }, { 10, 1.81 }, { 40, 1.81 }, { 120, 1.81 },
 			{ 150, 80 }, { 300, 80 }, { 450, 150 } };
-		int stockShows = 0, dropShows = 0;
-		printf("  coplanar floor, ground pixels showing through (most in a frame / changes over 30 frames):\n");
+		int oldShows = 0, dropShows = 0;
+		printf("  ground 14 cm through a floor, pixels showing through (most in a frame / changes over 30 frames):\n");
 		for (const auto& vw : views) {
-			int c0 = 0, c1 = 0;
-			const int s0 = shows(vw[0], vw[1], false, c0), s1 = shows(vw[0], vw[1], true, c1);
-			printf("    %3.0f m away, %3.0f m up: stock %5d / %6d, drop %5d / %5d\n", vw[0], vw[1], s0, c0, s1, c1);
-			stockShows += s0;
-			dropShows += s1 + c1;
+			int c0 = 0, c1 = 0, c2 = 0;
+			const int s0 = shows(vw[0], vw[1], 0.0f, c0), s1 = shows(vw[0], vw[1], 0.01f, c1),
+				s2 = shows(vw[0], vw[1], kTerrainDropDefault, c2);
+			printf("    %3.0f m away, %3.0f m up: stock %5d / %6d, 1 cm %5d / %5d, default %5d / %5d\n",
+				vw[0], vw[1], s0, c0, s1, c1, s2, c2);
+			oldShows += s1;
+			dropShows += s2 + c2;
 		}
+		gTerrainDrop = kTerrainDropDefault;
 		GLint mode = 0;
 		glGetIntegerv(GL_MATRIX_MODE, &mode);
 		GLfloat before[16], after[16], factor = -1, units = -1;
@@ -1636,8 +1652,8 @@ static void testOpenGL() {
 			!glIsEnabled(GL_POLYGON_OFFSET_FILL) && factor == 0.5f && units == 2.0f && gTerrainUnitsNow == 0.0f;
 		glPolygonOffset(0.0f, 0.0f);
 		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-		check(stockShows > 0 && dropShows == 0 && restored && glGetError() == GL_NO_ERROR,
-			"Terrain drop: a coplanar building floor flickers against the ground without it, never with it");
+		check(oldShows > 0 && dropShows == 0 && restored && glGetError() == GL_NO_ERROR,
+			"Terrain drop: ground 14 cm through a building floor shows through at 1 cm, never at the default");
 	}
 
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged
