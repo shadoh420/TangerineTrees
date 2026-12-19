@@ -939,6 +939,111 @@ static void testOpenGL() {
 		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
 		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
 
+		// Sun-facing relief: a wall facing the camera (identity camera, so world = eye), u running across it, height
+		// rising along u at full slope, under a white lightmap. The map's sun comes in through the planet globals. The
+		// relief normal leans 45 degrees towards -u: lit from the -u side the wall gains 0.293 from the sun and loses
+		// 0.146 from the sky (x1.146); lit from the +u side it faces away (x0.5, the floor). With u running the other way
+		// across the wall the two swap, so the slope follows the texture, not the screen. SetBuildingNormals(0) keeps the
+		// top-left light: x1.5 whatever the sun (200 x 1.5 clips at 255).
+		{
+			static float testShadowDir[3];
+			static char testShadows = 1;
+			gPlanetShadowDir = testShadowDir;
+			gPlanetShadows = &testShadows;
+			const unsigned char uphillU[4] = { 255, 128, 0, 0 }, white[4] = { 255, 255, 255, 255 };
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, uphillU);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+			const float id[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+			memcpy(gViewRot, id, sizeof(id));
+			// Pixel (32, 64) of the wall (u along x, v along y), lit by a sun from direction (sunX, sunY) at 45 degrees.
+			auto shadeAt = [&](float sunX, bool uAlongX, float sunY = 0.0f) {
+				const float s = 0.70710678f;
+				testShadowDir[0] = -sunX * s; testShadowDir[1] = -sunY * s; testShadowDir[2] = -s; // away from the sun
+				QueryPerformanceCounter(&gViewTick);
+				fog[0] = 1000.0f; fog[1] = 2000.0f;
+				if (!beginStructureFog(surf, st, true, true)) return -1.0f;
+				glDisableClientState(GL_VERTEX_ARRAY);
+				glBegin(GL_QUADS);
+				for (int i = 0; i < 4; ++i) {
+					glTexCoord2f(uAlongX ? verts[i][0] / 64.0f : 1.0f - verts[i][0] / 64.0f, verts[i][1] / 64.0f);
+					glVertex3f(verts[i][0], verts[i][1], verts[i][2]);
+				}
+				glEnd();
+				glEnableClientState(GL_VERTEX_ARRAY);
+				endStructureFog(st);
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+				return px[(64 * 128 + 32) * 4] / (float)swapped[0];
+			};
+			const float fromMinusU = shadeAt(-1.0f, true), fromPlusU = shadeAt(1.0f, true);
+			const float flippedMinus = shadeAt(-1.0f, false), flippedPlus = shadeAt(1.0f, false);
+			gBldNormals = false;
+			const float topLeft = shadeAt(1.0f, true);
+			gBldNormals = true;
+			// Height rising along v instead (v runs along y): the same, along y.
+			const unsigned char uphillV[4] = { 128, 255, 0, 0 };
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, uphillV);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			const float fromMinusV = shadeAt(0.0f, true, -1.0f), fromPlusV = shadeAt(0.0f, true, 1.0f);
+			printf("  sun-facing relief: sun from -u x%.3f, from +u x%.3f; u reversed x%.3f, x%.3f; -v x%.3f, +v x%.3f; "
+				"top-left light x%.3f\n", fromMinusU, fromPlusU, flippedMinus, flippedPlus, fromMinusV, fromPlusV, topLeft);
+			check(fabsf(fromMinusU - 1.146f) < 0.02f && fabsf(fromPlusU - 0.5f) < 0.02f &&
+				fabsf(flippedMinus - 0.5f) < 0.02f && fabsf(flippedPlus - 1.146f) < 0.02f && fabsf(topLeft - 255.0f / 200.0f) < 0.01f &&
+				fabsf(fromMinusV - 1.146f) < 0.02f && fabsf(fromPlusV - 0.5f) < 0.02f && glGetError() == GL_NO_ERROR,
+				"Building relief: lit by the map's sun through the wall's own normal, following the texture's direction");
+
+			// Shine: a flat wall (no relief) of the same texture, the sun straight in front of it. With no materials.csv
+			// entry it draws exactly as before (red 200); listed as fully rough metal, the sun's highlight adds about
+			// 3/8 * F0 (the texture's own colour, red 0.78) and red reaches the top. With the map's sun missing (the
+			// fallback sun), no highlight. No sky snapshot here, so no sky reflection either.
+			const unsigned char flat[4] = { 128, 128, 0, 0 };
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			int plainRed = -1, metalRed = -1, fallbackRed = -1;
+			auto drawFront = [&](int& red) {
+				QueryPerformanceCounter(&gViewTick);
+				fog[0] = 1000.0f; fog[1] = 2000.0f;
+				if (!beginStructureFog(surf, st, true, true)) return;
+				glDisableClientState(GL_VERTEX_ARRAY);
+				glBegin(GL_QUADS);
+				for (int i = 0; i < 4; ++i) {
+					glTexCoord2f(verts[i][0] / 64.0f, verts[i][1] / 64.0f);
+					glVertex3f(verts[i][0], verts[i][1], verts[i][2]);
+				}
+				glEnd();
+				glEnableClientState(GL_VERTEX_ARRAY);
+				endStructureFog(st);
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+				red = px[(64 * 128 + 32) * 4];
+			};
+			testShadowDir[0] = 0.0f; testShadowDir[1] = 0.0f; testShadowDir[2] = -1.0f; // the sun behind the camera
+			const float shineWas = gBldShine;
+			gBldShine = 1.0f; // full strength, so the highlight clips
+			drawFront(plainRed);
+			gMatCode[0] = 15.0f * 16.0f + 15.0f; // metal 1, roughness 1
+			++gMatVersion;
+			drawFront(metalRed);
+			testShadows = 0;
+			drawFront(fallbackRed);
+			testShadows = 1;
+			gBldShine = shineWas;
+			gMatCode[0] = 0.0f;
+			++gMatVersion;
+			gViewTick.QuadPart = 0; // the tests after this one light relief from the top left
+			printf("  shine: red unlisted %d, metal %d, fallback sun %d\n", plainRed, metalRed, fallbackRed);
+			check(abs(plainRed - 200) <= 1 && metalRed >= 245 && abs(fallbackRed - 200) <= 1 && glGetError() == GL_NO_ERROR,
+				"Building shine: a listed metal catches the map's sun; unlisted, or with the fallback sun, unchanged");
+		}
+
 		// Anti-tiling: a 2x2 swapped texture repeated 4x4 times over the quad, listed with its lines locked both ways
 		// and every turn allowed, turns some repeats; switched off it draws exactly as before.
 		{

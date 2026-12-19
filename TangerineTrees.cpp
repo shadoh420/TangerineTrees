@@ -2125,7 +2125,13 @@ static const char* STRUCT_FRAG_SRC =
 "uniform sampler2DArray uRelief;\n" // unit 7: building remaster relief, RG = height slope
 "uniform float uReliefStrength;\n" // 0 = off
 "uniform float uGlowStrength;\n"   // 0 = off; relief BA = glow halo, core
-"uniform float uBldDebug;\n"       // 1: swapped textures tinted green, the engine's own magenta
+"uniform float uBldDebug;\n"       // 1: swapped textures tinted green, the engine's own magenta; 2: relief light
+"uniform vec3 uSunEye;\n"          // toward the map's sun, eye space
+"uniform vec3 uUpEye;\n"           // world up, eye space
+"uniform float uSunOn;\n"          // 1: relief lit through the wall's own normal; 0: from the texture's top left
+"uniform float uSunReal;\n"        // 1: uSunEye is the map's own sun (highlights allowed)
+"uniform float uShine;\n"          // 0 = no shine
+"uniform vec4 uMat[64];\n"         // per relief layer (4 a vec4): metal * 16 + roughness, 0..15 each; 0 = none
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
 "uniform vec2 uViewportOrigin;\n"
@@ -2235,10 +2241,61 @@ static const char* STRUCT_FRAG_SRC =
 "    base.rgb = mix(c0, c1, o - oc);\n"
 "    rel = mix(r0, r1, o - oc);\n"
 "}\n"
+// Relief lit through the wall's own normal: the relief's height slope g (per texel, along u and v) tilts the face normal
+// along the texture's directions on the wall, and the light changes by how much more or less the tilted normal faces the
+// sun and the sky than the flat wall did. The engine's lightmap already holds the flat wall's light, so only the change
+// is applied. Sun only where the wall faces it and the lightmap is bright (dim = shadow or indoors); sky everywhere.
+// N: the flat wall's normal, nb: leaned by the relief; false where the wall is seen exactly edge-on.
+"bool reliefNormal(vec2 g, vec3 wx, vec3 wy, vec2 dx, vec2 dy, out vec3 N, out vec3 nb) {\n"
+"    vec3 n0 = cross(wx, wy);\n"
+"    float nn = dot(n0, n0);\n"
+"    N = vec3(0.0, 0.0, 1.0); nb = N;\n"
+"    if (nn < 1e-24) return false;\n"
+"    N = n0 * inversesqrt(nn);\n"
+"    if (dot(N, vEye) > 0.0) N = -N;\n" // the side the camera sees
+// Gradients of u and v along the wall, from the screen derivatives; the same whichever way the screen basis turns.
+"    vec3 gu = (dx.x * cross(wy, n0) + dy.x * cross(n0, wx)) / nn;\n"
+"    vec3 gv = (dx.y * cross(wy, n0) + dy.y * cross(n0, wx)) / nn;\n"
+"    vec3 tu = gu * inversesqrt(max(dot(gu, gu), 1e-24));\n"
+"    vec3 tv = gv * inversesqrt(max(dot(gv, gv), 1e-24));\n"
+"    nb = normalize(N - uReliefStrength * (g.x * tu + g.y * tv));\n"
+"    return true;\n"
+"}\n"
+// How much the sun reaches this texel: the wall faces it and the lightmap is bright (dim = shadow or indoors).
+"float sunReach(vec3 N, float lmax) {\n"
+"    return smoothstep(-0.05, 0.2, dot(N, uSunEye)) * smoothstep(0.2, 0.6, lmax);\n"
+"}\n"
+"float sunShade(vec3 N, vec3 nb, float lmax) {\n"
+"    return 1.0 + sunReach(N, lmax) * (dot(nb, uSunEye) - dot(N, uSunEye)) + 0.5 * (dot(nb, uUpEye) - dot(N, uUpEye));\n"
+"}\n"
+// Shine from materials.csv, added to the baked look (the texture already holds the surface's own colour):
+// - the map's sun as a highlight (normalised Blinn-Phong, Schlick Fresnel), only where the sun reaches, at the
+//   lightmap's colour and brightness, which stand in for the sun's;
+// - for metal, the sky's blurred colour reflected, stronger at grazing angles and when smooth, only for reflections
+//   pointing up, also at the lightmap's colour.
+// Metal tints both by the texture's colour; other surfaces reflect 4% (more at grazing angles), untinted.
+"vec3 shine(float code, vec3 base, vec3 light, float lmax, vec3 N, vec3 nb) {\n"
+"    float metal = floor(code / 16.0) / 15.0, rough = mod(code, 16.0) / 15.0;\n"
+"    vec3 V = normalize(-vEye);\n"
+"    vec3 F0 = mix(vec3(0.04), base, metal);\n"
+"    float a = rough * rough;\n"
+"    float p = max(2.0 / max(a * a, 1e-4) - 2.0, 1.0);\n"
+"    vec3 H = normalize(uSunEye + V);\n"
+"    float nh = max(dot(nb, H), 0.0);\n"
+"    vec3 Fs = F0 + (1.0 - F0) * pow(1.0 - max(dot(V, H), 0.0), 5.0);\n"
+"    vec3 s = uSunReal * sunReach(N, lmax) * (p + 2.0) / 8.0 * pow(nh, p) * Fs * light;\n"
+"    vec3 R = reflect(-V, nb);\n"
+"    vec3 Fv = F0 + (1.0 - F0) * pow(1.0 - max(dot(nb, V), 0.0), 5.0);\n"
+"    vec3 sky = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
+"    s += step(0.001, uSkyWeight) * metal * (1.0 - rough) * smoothstep(-0.2, 0.4, dot(R, uUpEye)) * Fv * sky * light;\n"
+"    return min(uShine * s, vec3(1.0));\n"
+"}\n"
 "void main() {\n"
 "    vec4 base = texture(uBase, vBaseUv);\n"
 "    vec2 dx = dFdx(vBaseUv), dy = dFdy(vBaseUv);\n"
 "    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
+"    float shade = 1.0;\n"
+"    vec3 glint = vec3(0.0);\n"
 "    vec4 light = texture(uLight, vLightUv);\n"
 "    float vis = clamp(vVis, 0.0, 1.0);\n"
 "    // A swapped building texture carries alpha 254 - layer; the engine's own textures are opaque (255).\n"
@@ -2256,8 +2313,15 @@ static const char* STRUCT_FRAG_SRC =
 "        float lmax = max(light.r, max(light.g, light.b));\n"
 "        vec3 tint = mix(vec3(1.0), light.rgb / max(lmax, 0.02), smoothstep(0.02, 0.1, lmax));\n"
 "        vec3 lit = base.rgb * mix(light.rgb, tint, r.a * min(uGlowStrength, 1.0) * vis);\n"
-"        // Zero-mean relief lit from the texture's top left, like its painted bevels.\n"
-"        lit *= clamp(1.0 + uReliefStrength * 0.7071 * (g.x + g.y), 0.5, 1.5);\n"
+"        // Zero-mean relief, lit by the map's sun and sky, or else from the texture's top left like its painted bevels.\n"
+"        vec3 N, nb;\n"
+"        bool faced = uSunOn > 0.5 && reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
+"        shade = clamp(faced ? sunShade(N, nb, lmax) : uSunOn > 0.5 ? 1.0 : 1.0 + uReliefStrength * 0.7071 * (g.x + g.y),\n"
+"            0.5, 1.5);\n"
+"        lit *= shade;\n"
+"        int li = int(layer);\n"
+"        float code = li < 254 ? uMat[li >> 2][li & 3] : 0.0;\n"
+"        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, light.rgb, lmax, N, nb); lit += glint; }\n"
 "        // Halo: the light's colour (its blurred texture, at full brightness) spills onto the texels around it,\n"
 "        // not onto the light itself, which is already at full brightness and would clip to white.\n"
 "        vec3 hue = textureLod(uBase, vBaseUv, 3.0).rgb * tint;\n"
@@ -2270,7 +2334,11 @@ static const char* STRUCT_FRAG_SRC =
 "    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
 "    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
 "    fragColor = vec4(mix(mix(uHazeColor, sky, w), col.rgb, vis), col.a);\n"
-"    if (uBldDebug > 0.5)\n"
+"    if (uBldDebug > 2.5)\n"
+"        fragColor.rgb = glint;\n"
+"    else if (uBldDebug > 1.5)\n"
+"        fragColor.rgb = vec3(0.5 * shade);\n"
+"    else if (uBldDebug > 0.5)\n"
 "        fragColor.rgb = mix(fragColor.rgb, base.a < 254.5 / 255.0 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0), 0.4);\n"
 "}\n";
 
@@ -2323,7 +2391,30 @@ static bool gAntiTile = true;      // TangerineTrees::SetAntiTile
 static float gAtSeed = 0.0f;       // the building being drawn, 0..1020: copies vary apart
 static int gAtCount = 0;           // decoded masters from antitile.csv that hold a relief layer (at most 16)
 static float gAtKey[16 * 4], gAtInfo[16 * 4];
-static bool gBldDebug = false;     // TangerineTrees::SetBuildingDebug
+static int gBldDebug = 0;          // TangerineTrees::SetBuildingDebug: 1 swaps tinted, 2 the relief's light factor alone
+static bool gBldNormals = true;    // TangerineTrees::SetBuildingNormals: relief lit by the map's sun, 0 from the top left
+static GLint gLocStructSunEye = -1, gLocStructUpEye = -1, gLocStructSunOn = -1;
+static float gBldShine = 0.2f;     // TangerineTrees::SetBuildingShine: highlights and sky reflection from materials.csv
+                                   // (0.2: the user's choice in game; 1 was a bit too strong)
+static float gMatCode[256];        // per relief layer: metal * 16 + roughness (0 = no material)
+static unsigned gMatVersion = 1, gMatUploaded = 0; // gMatCode is in the structure program when they match
+static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1;
+// Camera rotation (world to eye, GL column-major 3x3), read where the terrain is drawn: there the modelview is the
+// camera's own matrix, while a building's draw adds the building's rotation. Older than 250 ms, it is not used.
+static float gViewRot[9];
+static LARGE_INTEGER gViewTick = {};
+// The map's sun. Planet::load (0x4aa270) writes the shadow-casting planet's light direction, pointing away from the sun,
+// to Planet::shadowDirection and sets Planet::shadows; the engine's player shadows read the same two
+// (ShapeBase::onSimRenderQueryImage). Pointers so the tests can stand in for the engine.
+#ifdef TANGERINE_TEST
+static const float kTestNoSunDir[3] = {};
+static const char kTestNoShadows = 0;
+static const float* gPlanetShadowDir = kTestNoSunDir;
+static const char* gPlanetShadows = &kTestNoShadows;
+#else
+static const float* gPlanetShadowDir = (const float*)0x6d24fc;
+static const char* gPlanetShadows = (const char*)0x725038;
+#endif
 static GLuint gBldReliefTex = 0;   // TEX_ID_BLDRELIEF once uploaded
 static float gBldRelief = 1.0f;    // TangerineTrees::SetBuildingRelief
 static float gBldGlow = 1.0f;      // TangerineTrees::SetBuildingGlow
@@ -2756,6 +2847,13 @@ static bool ensureGLReady() {
 		gLocStructReliefStrength = glfn.glGetUniformLocation(gStructProg, "uReliefStrength");
 		gLocStructGlowStrength = glfn.glGetUniformLocation(gStructProg, "uGlowStrength");
 		gLocStructBldDebug = glfn.glGetUniformLocation(gStructProg, "uBldDebug");
+		gLocStructSunEye = glfn.glGetUniformLocation(gStructProg, "uSunEye");
+		gLocStructUpEye = glfn.glGetUniformLocation(gStructProg, "uUpEye");
+		gLocStructSunOn = glfn.glGetUniformLocation(gStructProg, "uSunOn");
+		gLocStructMat = glfn.glGetUniformLocation(gStructProg, "uMat");
+		gLocStructSunReal = glfn.glGetUniformLocation(gStructProg, "uSunReal");
+		gLocStructShine = glfn.glGetUniformLocation(gStructProg, "uShine");
+		gMatUploaded = 0; // a new program holds no materials yet
 		gLocStructAtSeed = glfn.glGetUniformLocation(gStructProg, "uAtSeed");
 		gLocStructAtCount = glfn.glGetUniformLocation(gStructProg, "uAtCount");
 		gLocStructAtKey = glfn.glGetUniformLocation(gStructProg, "uAtKey");
@@ -4618,7 +4716,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 		glfn.glUseProgram(gShapeProg);
 		glfn.glUniform1f(gLocShapeSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f);
 		glfn.glUniform1f(gLocShapeRelief, relief ? gBldRelief : 0.0f);
-		glfn.glUniform1f(gLocShapeDebug, gBldDebug ? 1.0f : 0.0f);
+		glfn.glUniform1f(gLocShapeDebug, gBldDebug == 1 ? 1.0f : 0.0f);
 		glfn.glUniform1f(gLocShapeHasHaze, hazed ? 1.0f : 0.0f);
 		glfn.glUniform2f(gLocShapeVpOrigin, (float)vp[0], (float)vp[1]);
 		glfn.glUniform2f(gLocShapeVpSize, (float)vp[2], (float)vp[3]);
@@ -4631,7 +4729,31 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glUniform1f(gLocStructSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f); // same blend as the terrain's far layer
 	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
 	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
-	glfn.glUniform1f(gLocStructBldDebug, gBldDebug ? 1.0f : 0.0f);
+	glfn.glUniform1f(gLocStructBldDebug, (float)gBldDebug);
+	// Sun-facing relief: the map's sun (else the terrain's fixed one) and world up, turned into the camera's space.
+	const bool sunOn = relief && gBldNormals && gViewTick.QuadPart && gSkySnapFreq.QuadPart > 0 &&
+		(now.QuadPart - gViewTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart;
+	float sun[3] = { gSunDir[0], gSunDir[1], gSunDir[2] };
+	bool sunReal = false; // the map's own sun, not the fallback: only then are there sun highlights
+	if (sunOn && *gPlanetShadows) {
+		const float* d = gPlanetShadowDir;
+		const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+		if (isfinite(len) && len > 0.5f && len < 2.0f) {
+			for (int i = 0; i < 3; ++i) sun[i] = -d[i] / len;
+			sunReal = true;
+		}
+	}
+	glfn.glUniform1f(gLocStructSunReal, sunReal ? 1.0f : 0.0f);
+	glfn.glUniform1f(gLocStructShine, gBldShine);
+	if (gMatUploaded != gMatVersion) {
+		glfn.glUniform4fv(gLocStructMat, 64, gMatCode);
+		gMatUploaded = gMatVersion;
+	}
+	const float* r = gViewRot;
+	glfn.glUniform3f(gLocStructSunEye, r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
+		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2]);
+	glfn.glUniform3f(gLocStructUpEye, r[6], r[7], r[8]);
+	glfn.glUniform1f(gLocStructSunOn, sunOn ? 1.0f : 0.0f);
 	glfn.glUniform1i(gLocStructAtCount, relief && antiTile ? gAtCount : 0);
 	if (relief && antiTile) {
 		glfn.glUniform1f(gLocStructAtSeed, gAtSeed);
@@ -4688,6 +4810,7 @@ struct BldMaster {
 	bool glow = false;                      // relief BA hold a glow mask
 	bool antiTile = false;                  // listed in antitile.csv: frame x, y, lock x, y, turns in at
 	float at[5] = {};
+	uint8_t mat = 0;                        // materials.csv: metal * 16 + roughness, each 0..15 (0 = not listed)
 	bool requested = false;                 // queued or being decoded
 	bool failed = false;                    // its master did not decode: never asked for again
 };
@@ -4957,6 +5080,19 @@ static void loadBuildingMasters(BldLoad* job) {
 			if (sscanf(line, "%95[^,],%f,%f,%f,%f,%f", name, &v[0], &v[1], &v[2], &v[3], &v[4]) == 6) antiTile[name] = v;
 		fclose(fp);
 	}
+	// materials.csv: name,metal,roughness (0..1 each), for shine on swapped building textures.
+	std::map<std::string, uint8_t> materials;
+	if (FILE* fp = fopen((job->dir + "\\materials.csv").c_str(), "r")) {
+		char line[256], name[96];
+		float metal = 0.0f, rough = 0.0f;
+		while (fgets(line, sizeof(line), fp))
+			if (sscanf(line, "%95[^,],%f,%f", name, &metal, &rough) == 3 && isfinite(metal) && isfinite(rough)) {
+				const int mq = (int)lroundf((std::max)(0.0f, (std::min)(1.0f, metal)) * 15.0f);
+				const int rq = (std::max)(1, (int)lroundf((std::max)(0.0f, (std::min)(1.0f, rough)) * 15.0f));
+				materials[name] = (uint8_t)(mq * 16 + rq); // roughness at least 1, so a listed entry is never 0
+			}
+		fclose(fp);
+	}
 	WIN32_FIND_DATAA fd;
 	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
 	if (f != INVALID_HANDLE_VALUE) {
@@ -4975,6 +5111,8 @@ static void loadBuildingMasters(BldLoad* job) {
 				}
 				auto at = antiTile.find(name);
 				if (at != antiTile.end()) { m.antiTile = true; std::copy(at->second.begin(), at->second.end(), m.at); }
+				auto mat = materials.find(name);
+				if (mat != materials.end()) m.mat = mat->second;
 				job->out.push_back(std::move(m));
 				InterlockedIncrement(&job->decoded);
 			}
@@ -5199,6 +5337,12 @@ static void tickBuildings() {
 			std::copy(info, info + 4, gAtInfo + gAtCount * 4);
 			++gAtCount;
 		}
+	{ // each relief layer's material, uploaded to the shader only when it changes
+		float codes[256] = {};
+		for (const BldMaster& m : gBldMasters)
+			if (m.layer >= 0 && m.layer < 256) codes[m.layer] = (float)m.mat;
+		if (memcmp(codes, gMatCode, sizeof(codes))) { memcpy(gMatCode, codes, sizeof(codes)); ++gMatVersion; }
+	}
 	const GLuint* names = NULL;
 	int count = 0;
 	if (gBldMasters.empty() || !readTexCache(gBldSurface, names, count)) return;
@@ -5528,6 +5672,13 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 		}
 	}
 
+	if (rc && self) { // the camera's own matrix, for sun-facing building relief
+		float m[16];
+		glGetFloatv(GL_MODELVIEW_MATRIX, m);
+		for (int c = 0; c < 3; ++c)
+			for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
+		QueryPerformanceCounter(&gViewTick);
+	}
 	TerrainDrop drop(gMode == 5 && rc && self); // until return: the engine's terrain and the terrain pass
 	((TerrainRenderFn)gOrigTerrainRender)(self, rc);
 
@@ -6037,12 +6188,31 @@ static const char* __cdecl cmdSetBuildingGlow(void*, int, int argc, const char**
 	return "True";
 }
 
-// Debug view: swapped building textures tinted green, the engine's own magenta (a swap without a relief layer
-// also shows magenta). Only interior draws that run the structure shader are tinted.
+// Debug view 1: swapped building textures tinted green, the engine's own magenta (a swap without a relief layer
+// also shows magenta). 2: grey = the relief's light factor alone (mid grey = unchanged). 3: the shine alone (black =
+// none). Only interior draws that run the structure shader are shown.
 static const char* __cdecl cmdSetBuildingDebug(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1][0] || argv[1][1] || argv[1][0] < '0' || argv[1][0] > '3') return "False";
+	gBldDebug = argv[1][0] - '0';
+	print("TangerineTrees: building debug view %s",
+		gBldDebug == 3 ? "shine" : gBldDebug == 2 ? "relief light" : gBldDebug ? "on" : "off");
+	return "True";
+}
+
+static const char* __cdecl cmdSetBuildingShine(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
+	gBldShine = v;
+	char text[32];
+	snprintf(text, sizeof(text), "%.2f", gBldShine);
+	print("TangerineTrees: building shine = %s", text);
+	return "True";
+}
+
+static const char* __cdecl cmdSetBuildingNormals(void*, int, int argc, const char** argv) {
 	if (argc < 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
-	gBldDebug = argv[1][0] == '1';
-	print("TangerineTrees: building debug view %s", gBldDebug ? "on" : "off");
+	gBldNormals = argv[1][0] == '1';
+	print("TangerineTrees: building relief lit by %s", gBldNormals ? "the map's sun" : "the top left");
 	return "True";
 }
 
@@ -6289,6 +6459,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
 	else if (key == "fxaa") v = gFxaa ? 1.0f : 0.0f;
 	else if (key == "antitile") v = gAntiTile ? 1.0f : 0.0f;
+	else if (key == "buildingnormals") v = gBldNormals ? 1.0f : 0.0f;
 	else if (key == "terraindrop") v = gTerrainDrop;
 	else if (key == "facets") v = gFacetStrength;
 	else if (key == "polygrid") v = gPolyGridStrength;
@@ -6695,6 +6866,8 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildingRelief", cmdSetBuildingRelief, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingGlow", cmdSetBuildingGlow, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingDebug", cmdSetBuildingDebug, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildingNormals", cmdSetBuildingNormals, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildingShine", cmdSetBuildingShine, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
