@@ -938,6 +938,138 @@ static void testOpenGL() {
 		const float tint[3] = { 0.5f, 0.75f, 1.0f };
 		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
 		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
+
+		// Anti-tiling: a 2x2 swapped texture repeated 4x4 times over the quad, listed with its lines locked both ways
+		// and every turn allowed, turns some repeats; switched off it draws exactly as before.
+		{
+			const unsigned char flat[4] = { 128, 128, 0, 0 }, quad2[16] = { 250, 0, 0, 254, 0, 250, 0, 254, 0, 0, 250, 254, 250, 250, 250, 254 };
+			const float uvs[4][2] = { { 0, 0 }, { 4, 0 }, { 4, 4 }, { 0, 4 } };
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, quad2);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+			glTexCoordPointer(2, GL_FLOAT, 0, uvs);
+			unsigned char plain[128 * 128 * 4] = {};
+			drawRelief();
+			memcpy(plain, px, sizeof(plain));
+			const float key[4] = { 0, 255, 0, 0 }, info[4] = { 0, 0, 1, 1 };
+			memcpy(gAtKey, key, sizeof(key));
+			memcpy(gAtInfo, info, sizeof(info));
+			gAtCount = 1;
+			const bool turned = drawRelief() && maxDiff(plain) > 100;
+			gAntiTile = false;
+			const bool off = drawRelief() && maxDiff(plain) == 0;
+			gAntiTile = true;
+			// Plain stone (blend path) at Tribes-sized world and texture coordinates, the camera moved 1/2000 of a
+			// unit: no patch may move. Narrow perspective views, as about 2000 px across a 90 degree view would show
+			// them: an oblique wall (the first port scaled its noise by rounding-prone derivatives and flickered all
+			// over) and a floor seen almost edge-on (scaling the noise by octaves still flickered there).
+			const float blend[4] = { 0, 0, 0, 1 };
+			memcpy(gAtInfo, blend, sizeof(blend));
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			auto flicker = [&](const float (*v)[4], const float (*uv)[2], float tilt, float camY, float camZ) {
+				glVertexPointer(3, GL_FLOAT, 16, v);
+				glTexCoordPointer(2, GL_FLOAT, 0, uv);
+				glMatrixMode(GL_PROJECTION);
+				glPushMatrix();
+				glLoadIdentity();
+				glFrustum(-0.067, 0.067, -0.067, 0.067, 1.0, 5000.0);
+				glMatrixMode(GL_MODELVIEW);
+				glPushMatrix();
+				for (int k = 0; k < 2; ++k) {
+					glLoadIdentity();
+					glRotatef(tilt, 1, 0, 0);
+					glTranslatef(k ? -1000.3005f : -1000.3f, -camY, -camZ);
+					drawRelief();
+					if (!k) memcpy(plain, px, sizeof(plain));
+				}
+				glPopMatrix();
+				glMatrixMode(GL_PROJECTION);
+				glPopMatrix();
+				glMatrixMode(GL_MODELVIEW);
+				int n = 0;
+				for (int i = 0; i < 128 * 128; ++i)
+					for (int c = 0; c < 3; ++c)
+						if (abs((int)px[i * 4 + c] - (int)plain[i * 4 + c]) > 24) { ++n; break; }
+				return n;
+			};
+			const float wallVerts[4][4] = { { 960, 1180, 270, 9 }, { 1040, 1180, 230, 9 }, { 1040, 1220, 230, 9 }, { 960, 1220, 270, 9 } };
+			const float wallUvs[4][2] = { { 300, 40 }, { 316, 40 }, { 316, 48 }, { 300, 48 } };
+			const float floorVerts[4][4] = { { 900, 1190, 300, 9 }, { 1100, 1190, 300, 9 }, { 1100, 1700, 300, 9 }, { 900, 1700, 300, 9 } };
+			const float floorUvs[4][2] = { { 1500, 800 }, { 1550, 800 }, { 1550, 927.5f }, { 1500, 927.5f } };
+			const int wallJumps = flicker(wallVerts, wallUvs, 0.0f, 1200.7f, 330.2f);
+			const int floorJumps = flicker(floorVerts, floorUvs, -75.0f, 1185.7f, 302.2f);
+			const int jumps = wallJumps + floorJumps;
+			printf("  anti-tiling flicker: wall %d, edge-on floor %d of %d pixels jump\n", wallJumps, floorJumps, 128 * 128);
+			glVertexPointer(3, GL_FLOAT, 16, verts);
+			gAtCount = 0;
+			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+			check(turned && off && glGetError() == GL_NO_ERROR,
+				"Building anti-tiling: a listed texture's repeats turn; SetAntiTile(0) draws exactly as before");
+			check(jumps <= 2, "Building anti-tiling: plain stone holds still when the camera moves a hair at Tribes coordinates");
+		}
+
+		// Elevator (shape) batches: GL-lit base MODULATE plus the engine's DECAL haze layer on unit 1. The shape
+		// program keeps fixed-function vertex lighting, so an engine texture matches stock; a swapped one gets relief.
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, slope);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		const unsigned char opaque[4] = { 200, 100, 60, 255 }, hazeTexel[4] = { 10, 200, 30, 128 };
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, opaque);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, hazeTexel);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+		const float diffuse[4] = { 0.8f, 0.6f, 0.4f, 1.0f }, black[4] = { 0, 0, 0, 1 }, dir[4] = { 0.3f, 0.2f, 1.0f, 0 },
+			ambient[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+		glLightfv(GL_LIGHT0, GL_DIFFUSE, diffuse);
+		glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+		glLightfv(GL_LIGHT0, GL_POSITION, dir);
+		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
+		glColorMaterial(GL_FRONT, GL_AMBIENT_AND_DIFFUSE);
+		glEnable(GL_COLOR_MATERIAL);
+		glEnable(GL_LIGHT0);
+		glEnable(GL_LIGHTING);
+		glColor4f(0.9f, 0.8f, 0.7f, 1.0f);
+		glNormal3f(0.0f, 0.0f, 1.0f);
+		unsigned char refHazed[128 * 128 * 4] = {}, refBare[128 * 128 * 4] = {};
+		glDrawArrays(GL_QUADS, 0, 4);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, refHazed);
+		auto drawShape = [&](bool hazed) {
+			const bool ok = beginStructureFog(surf, st, false, true, true, hazed);
+			if (ok) { glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			return ok;
+		};
+		check(drawShape(true) && maxDiff(refHazed) <= 1, "Elevator shading: lit, hazed engine texture draws exactly as stock");
+		glDisable(GL_TEXTURE_2D); // unit 1: a batch with no haze layer
+		glDrawArrays(GL_QUADS, 0, 4);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, refBare);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, swapped);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		bool shaped = drawShape(false);
+		for (int c = 0; c < 3 && shaped; ++c)
+			shaped = abs((int)px[(64 * 128 + 32) * 4 + c] - (std::min)(255, (int)(refBare[(64 * 128 + 32) * 4 + c] * 1.5f))) <= 2;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		check(shaped && prog == 0 && glGetError() == GL_NO_ERROR,
+			"Elevator shading: swapped texture lit x1.5 at full slope, program restored, GL_NO_ERROR");
+		glDisable(GL_LIGHTING);
+		glDisable(GL_LIGHT0);
+		glDisable(GL_COLOR_MATERIAL);
+		glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); // unit 1
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 		gBldReliefTex = 0;
 		glDeleteTextures(1, &reliefTex);
 		glDeleteTextures(1, &keep7);
@@ -1225,6 +1357,104 @@ static void testOpenGL() {
 		check(swapped == 1 && w == 32 && gBldSwaps.empty() && glGetError() == GL_NO_ERROR,
 			"Buildings: after a cache flush the restore writes nothing");
 
+		// A second copy of the texture that the master's first reference does not match (Broadside's bright
+		// cold_32b): stock until the copy is added as an extra reference, then swapped.
+		{
+			GLuint copy = 0;
+			glGenTextures(1, &copy);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, copy);
+			for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
+				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			BldMaster m2;
+			const bool built = makeBuildingMaster("ext_test2", look.data(), 8, 8, mas.data(), 32, 32, m2);
+			names[0] = copy;
+			*(int*)(cache + 0x08) = 1;
+			gBldMasters.assign(1, m2);
+			gMode = 5;
+			generation = 9;
+			tickBuildings();
+			const size_t without = gBldSwaps.size();
+			const bool added = addBuildingRef(gBldMasters[0], orig[0].data(), 8, 8) &&
+				!addBuildingRef(gBldMasters[0], orig[1].data(), 4, 4);
+			generation = 10;
+			tickBuildings();
+			levelOf(copy, 0, w);
+			check(built && without == 0 && added && gBldSwaps.size() == 1 && w == 32 && unitsKept() &&
+				glGetError() == GL_NO_ERROR, "Buildings: a copy matching only an extra reference is swapped");
+			gMode = 0;
+			tickBuildings();
+			glDeleteTextures(1, &copy);
+		}
+
+		// Only the reference is loaded: the first match queues the master's decode, the swap follows when the worker
+		// has it, and the decoded master is freed once no swap uses it and the budget is passed.
+		{
+			char dir[MAX_PATH];
+			GetTempPathA(MAX_PATH, dir);
+			const std::string bldDir = std::string(dir) + "tt_smoke_bld";
+			CreateDirectoryA(bldDir.c_str(), NULL);
+			{ // the master as a 24-bit BMP: WIC goes by the content, not the .png name
+				std::vector<unsigned char> bmp(54 + 32 * 32 * 3, 0);
+				bmp[0] = 'B'; bmp[1] = 'M';
+				*(uint32_t*)&bmp[2] = (uint32_t)bmp.size();
+				*(uint32_t*)&bmp[10] = 54;
+				*(uint32_t*)&bmp[14] = 40;
+				*(int32_t*)&bmp[18] = 32;
+				*(int32_t*)&bmp[22] = -32; // top-down
+				*(uint16_t*)&bmp[26] = 1;
+				*(uint16_t*)&bmp[28] = 24;
+				for (int i = 0; i < 32 * 32; ++i)
+					for (int c = 0; c < 3; ++c) bmp[54 + i * 3 + c] = mas[i * 4 + 2 - c];
+				FILE* f = NULL;
+				if (!fopen_s(&f, (bldDir + "\\ext_lazy.png").c_str(), "wb") && f) {
+					fwrite(bmp.data(), 1, bmp.size(), f);
+					fclose(f);
+				}
+			}
+			GLuint lazy = 0;
+			glGenTextures(1, &lazy);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, lazy);
+			for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
+				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			BldMaster r;
+			const bool refOnly = makeBuildingRef("ext_lazy", orig[0].data(), 8, 8, r) && r.mips.empty();
+			gBldMasters.assign(1, r);
+			gBldDir = bldDir;
+			names[0] = lazy;
+			*(int*)(cache + 0x08) = 1;
+			generation = 11;
+			gMode = 5;
+			tickBuildings();
+			const bool queued = gBldSwaps.empty() && gBldPending.size() == 1 && gBldMasters[0].requested;
+			for (int i = 0; i < 400 && gBldSwaps.empty(); ++i) {
+				Sleep(5);
+				tickBuildings();
+			}
+			levelOf(lazy, 0, w);
+			check(refOnly && queued && gBldSwaps.size() == 1 && w == 32 && gBldPending.empty() && gBldMasters[0].layer >= 0 &&
+				unitsKept() && glGetError() == GL_NO_ERROR, "Buildings: an undecoded master is decoded on demand, then swapped");
+
+			const size_t budget = gBldBudget;
+			gBldBudget = 0;
+			evictBuildingMasters();
+			const bool keptInUse = !gBldMasters[0].mips.empty();
+			gMode = 0;
+			tickBuildings(); // restores: no swap uses it any more
+			evictBuildingMasters();
+			check(keptInUse && gBldMasters[0].mips.empty() && gBldMasters[0].layer < 0 && !gBldFreeLayers.empty(),
+				"Buildings: a decoded master is freed over budget only when no swap uses it");
+			gBldBudget = budget;
+			glDeleteTextures(1, &lazy);
+			DeleteFileA((bldDir + "\\ext_lazy.png").c_str());
+			RemoveDirectoryA(bldDir.c_str());
+		}
+
 		gMode = prevMode;
 		gBldSurface = NULL;
 		gBldSupported = false;
@@ -1234,6 +1464,196 @@ static void testOpenGL() {
 		glDeleteTextures(1, &tex);
 		glDeleteTextures(1, &other);
 		glDeleteTextures(1, &keep);
+	}
+
+	// FXAA: a shallow black/white edge drawn without anti-aliasing gets intermediate pixels along it; flat areas
+	// and every GL state the pass touches stay as they were.
+	{
+		glfn.glUseProgram(0);
+		glfn.glBindVertexArray(0);
+		glViewport(0, 0, 128, 128);
+		glMatrixMode(GL_PROJECTION); glLoadIdentity();
+		glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_TEXTURE_2D); glDisable(GL_SCISSOR_TEST);
+		glDisable(GL_LIGHTING); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor3f(1.0f, 1.0f, 1.0f);
+		glBegin(GL_QUADS); // white below a line rising 0.3 across the width: long stair-steps
+		glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 0.13f); glVertex2f(-1.0f, -0.17f);
+		glEnd();
+		static uint8_t before[128 * 128 * 4], after[128 * 128 * 4];
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, before);
+		auto mids = [](const uint8_t* px) {
+			int n = 0;
+			for (int i = 0; i < 128 * 128; ++i) n += px[i * 4] > 8 && px[i * 4] < 247;
+			return n;
+		};
+
+		// Sentinel state the pass must restore.
+		const GLuint sentinel = 0x5454FFF0u;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, sentinel);
+		const uint8_t one[4] = { 1, 2, 3, 4 };
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glEnable(GL_BLEND); glEnable(GL_DEPTH_TEST); glEnable(GL_SCISSOR_TEST);
+		glScissor(0, 0, 128, 128);
+		glDepthMask(GL_TRUE);
+		glfn.glUseProgram(gTerrainProg);
+		while (glGetError() != GL_NO_ERROR) {}
+
+		applyFxaa(0, 0, 128, 128);
+		const GLenum err = glGetError();
+		GLint prog = 0, act = 0, tex7 = 0, vp[4] = {}, depthMask = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glGetIntegerv(GL_VIEWPORT, vp);
+		glGetIntegerv(GL_DEPTH_WRITEMASK, &depthMask);
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex7);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		const bool enables = glIsEnabled(GL_BLEND) && glIsEnabled(GL_DEPTH_TEST) && glIsEnabled(GL_SCISSOR_TEST);
+		glfn.glUseProgram(0);
+		glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, after);
+
+		printf("  FXAA edge pixels between black and white: before %d, after %d\n", mids(before), mids(after));
+		check(gFxaaProg != 0 && err == GL_NO_ERROR, "FXAA: shader builds and the pass raises no GL error");
+		check(mids(before) == 0 && mids(after) >= 64,
+			"FXAA: the aliased edge gains intermediate pixels (none before)");
+		check(after[(2 * 128 + 2) * 4] == 255 && after[(125 * 128 + 125) * 4] == 0 &&
+			after[(2 * 128 + 125) * 4] == 255 && after[(125 * 128 + 2) * 4] == 0,
+			"FXAA: flat areas away from the edge are unchanged");
+		check(prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && tex7 == (GLint)sentinel && enables && depthMask &&
+			vp[0] == 0 && vp[2] == 128 && vp[3] == 128, "FXAA: program, texture unit, binding, enables and viewport restored");
+		glDeleteTextures(1, &sentinel);
+	}
+
+	// Terrain drop: ground rising through a building floor as at the Raindance bridge's south end (measured from the map:
+	// up to 14 cm over a shallow patch), drawn the way 1.40 draws them (camera matrix loaded, terrain in grid coordinates
+	// under a large transform, floor in local coordinates under its own; terrain first, both LEQUAL). The ground is a
+	// ridge 14 cm above the floor along one grid line, falling to 14 cm below it one square away, its heights moving up to
+	// 5 mm a frame as 1.40's level of detail moves them, while the view turns 0.02 degrees a frame at about the game's
+	// pixel size. The old 1 cm drop still lets it through; the default never does. Matrices are restored after.
+	{
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_LIGHTING); glDisable(GL_FOG); glDisable(GL_CULL_FACE); glDisable(GL_ALPHA_TEST);
+		glDisable(GL_POLYGON_OFFSET_FILL);
+		glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
+		glViewport(0, 0, 128, 128);
+		const double eyeXY[2] = { -256.5011, 266.5118 }, ground = 69.85; // camera from the Raindance log, 1.81 m up
+		const float terrainMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -2700, -2700, 0, 1 }; // grid = world + 2700
+		const float objMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -250.25f, 262.75f, 60.0f, 1 };
+		std::vector<uint8_t> img(128 * 128 * 4);
+		// Pixels of ground showing through the floor: per frame at most, and how many change from frame to frame.
+		auto shows = [&](double dist, double height, float dropBy, int& changed) {
+			gTerrainDrop = dropBy;
+			const double eye[3] = { eyeXY[0], eyeXY[1], ground + height };
+			std::vector<uint8_t> last;
+			int worst = 0;
+			changed = 0;
+			for (int f = 0; f < 30; ++f) {
+				const double yaw = (40.0 + 0.02 * f) * 3.14159265358979 / 180.0;
+				const double tx = eye[0] + dist * cos(yaw), ty = eye[1] + dist * sin(yaw);
+				double fw[3] = { tx - eye[0], ty - eye[1], ground - eye[2] };
+				const double fl = sqrt(fw[0] * fw[0] + fw[1] * fw[1] + fw[2] * fw[2]);
+				for (double& c : fw) c /= fl;
+				double rt[3] = { fw[1], -fw[0], 0 }; // forward x up(0,0,1)
+				const double rl = sqrt(rt[0] * rt[0] + rt[1] * rt[1]);
+				rt[0] /= rl; rt[1] /= rl;
+				const double up[3] = { rt[1] * fw[2] - rt[2] * fw[1], rt[2] * fw[0] - rt[0] * fw[2], rt[0] * fw[1] - rt[1] * fw[0] };
+				float view[16] = {};
+				for (int i = 0; i < 3; ++i) { view[i * 4 + 0] = (float)rt[i]; view[i * 4 + 1] = (float)up[i]; view[i * 4 + 2] = (float)-fw[i]; }
+				view[12] = (float)-(rt[0] * eye[0] + rt[1] * eye[1] + rt[2] * eye[2]);
+				view[13] = (float)-(up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2]);
+				view[14] = (float)(fw[0] * eye[0] + fw[1] * eye[1] + fw[2] * eye[2]);
+				view[15] = 1.0f;
+				glMatrixMode(GL_PROJECTION);
+				glLoadIdentity();
+				const double w = 0.1 * tan(3.0 * 3.14159265358979 / 180.0); // 6 degrees over 128 px: 1920 px over 90
+				glFrustum(-w, w, -w, w, 0.1, 1273.03);
+				glMatrixMode(GL_MODELVIEW);
+				glLoadMatrixf(view);
+				glClearColor(0, 0, 0, 1);
+				glClearDepth(1.0);
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				{
+					TerrainDrop drop(true);
+					glPushMatrix();
+					glMultMatrixf(terrainMat);
+					glColor3ub(255, 0, 0);
+					const float gx = (float)(floor((tx + 2700.0) / 8.0) * 8.0), gy = (float)(floor((ty + 2700.0) / 8.0) * 8.0);
+					glBegin(GL_TRIANGLES);
+					// Ridge along the target's grid line: +14 cm there, -14 cm one square away, moving up to 5 mm a frame.
+					auto hz = [&](int i, int j) {
+						return (float)(ground + (i == 0 ? 0.14 : -0.14 * abs(i)) + 0.005 * sin(f * 1.7 + i * 0.3 + j * 0.7));
+					};
+					for (int i = -50; i < 50; ++i)
+						for (int j = -50; j < 50; ++j) {
+							const float x0 = gx + 8.0f * i, y0 = gy + 8.0f * j, x1 = x0 + 8.0f, y1 = y0 + 8.0f;
+							const float z00 = hz(i, j), z10 = hz(i + 1, j), z11 = hz(i + 1, j + 1), z01 = hz(i, j + 1);
+							glVertex3f(x0, y0, z00); glVertex3f(x1, y0, z10); glVertex3f(x1, y1, z11);
+							glVertex3f(x0, y0, z00); glVertex3f(x1, y1, z11); glVertex3f(x0, y1, z01);
+						}
+					glEnd();
+					glPopMatrix();
+				}
+				glPushMatrix();
+				glMultMatrixf(objMat);
+				glColor3ub(0, 255, 0);
+				const float lx = (float)(tx + 250.25), ly = (float)(ty - 262.75), lz = (float)(ground - 60.0);
+				glBegin(GL_TRIANGLES);
+				for (int i = -25; i < 25; ++i) // 16 m squares, the size of the bridge deck's own polygons
+					for (int j = -25; j < 25; ++j) {
+						// Each corner from its own index, so neighbouring squares share exact vertices and leave no cracks.
+						const float x0 = lx + 16.0f * i, y0 = ly + 16.0f * j, x1 = lx + 16.0f * (i + 1), y1 = ly + 16.0f * (j + 1);
+						glVertex3f(x0, y0, lz); glVertex3f(x1, y0, lz); glVertex3f(x1, y1, lz);
+						glVertex3f(x0, y0, lz); glVertex3f(x1, y1, lz); glVertex3f(x0, y1, lz);
+					}
+				glEnd();
+				glPopMatrix();
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
+				int red = 0;
+				for (int i = 0; i < 128 * 128; ++i) red += img[i * 4] > 128;
+				worst = (std::max)(worst, red);
+				if (!last.empty())
+					for (int i = 0; i < 128 * 128; ++i) changed += (img[i * 4] > 128) != (last[i * 4] > 128);
+				last = img;
+			}
+			return worst;
+		};
+		// On foot at the bridge end, then flying high over it, out to the map's visible distance.
+		const double views[][2] = { { 1, 1.81 }, { 3, 1.81 }, { 10, 1.81 }, { 40, 1.81 }, { 120, 1.81 },
+			{ 150, 80 }, { 300, 80 }, { 450, 150 } };
+		int oldShows = 0, dropShows = 0;
+		printf("  ground 14 cm through a floor, pixels showing through (most in a frame / changes over 30 frames):\n");
+		for (const auto& vw : views) {
+			int c0 = 0, c1 = 0, c2 = 0;
+			const int s0 = shows(vw[0], vw[1], 0.0f, c0), s1 = shows(vw[0], vw[1], 0.01f, c1),
+				s2 = shows(vw[0], vw[1], kTerrainDropDefault, c2);
+			printf("    %3.0f m away, %3.0f m up: stock %5d / %6d, 1 cm %5d / %5d, default %5d / %5d\n",
+				vw[0], vw[1], s0, c0, s1, c1, s2, c2);
+			oldShows += s1;
+			dropShows += s2 + c2;
+		}
+		gTerrainDrop = kTerrainDropDefault;
+		GLint mode = 0;
+		glGetIntegerv(GL_MATRIX_MODE, &mode);
+		GLfloat before[16], after[16], factor = -1, units = -1;
+		glPolygonOffset(0.5f, 2.0f);
+		glGetFloatv(GL_MODELVIEW_MATRIX, before);
+		{ TerrainDrop drop(true); }
+		glGetFloatv(GL_MODELVIEW_MATRIX, after);
+		glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor);
+		glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
+		const bool restored = memcmp(before, after, sizeof(before)) == 0 && mode == GL_MODELVIEW &&
+			!glIsEnabled(GL_POLYGON_OFFSET_FILL) && factor == 0.5f && units == 2.0f && gTerrainUnitsNow == 0.0f;
+		glPolygonOffset(0.0f, 0.0f);
+		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		check(oldShows > 0 && dropShows == 0 && restored && glGetError() == GL_NO_ERROR,
+			"Terrain drop: ground 14 cm through a building floor shows through at 1 cm, never at the default");
 	}
 
 	// Verify M10: ensureGLReady detects destroyed GL objects even when HGLRC handle value is unchanged

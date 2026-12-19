@@ -1,0 +1,12 @@
+name,frame_x,frame_y,lock_x,lock_y,turns
+base_rock,0.0,0.0,0,0,255
+base_steel,0.0,0.0,0,0,255
+ext_grey,0.0,0.0,0,0,255
+ext_grey10,0.0,0.0,0,1,1
+ext_grey2,0.0332,0.0332,0,0,255
+ext_iron,0.0034,0.0034,0,0,1
+ext_stone6,0.0859,0.0859,0,0,255
+iconcretebock,0.0,0.0,1,1,1
+iltconcrete,0.0,0.0,0,0,255
+metal_ft,0.0,0.0,1,1,1
+warm_wt,0.0,0.0,0,1,17
