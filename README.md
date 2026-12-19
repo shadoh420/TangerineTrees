@@ -160,4 +160,4 @@ Only custom overrides that differ from the chosen preset are written to the file
 
 MIT, see [`LICENSE`](LICENSE). Copyright (c) 2026 shadohT1. This covers the source, the tools and everything under `assets/`, including the textures, except the files below.
 
-`assets/buildings/*.ref.png` are original Starsiege: Tribes textures, kept for recognition and not covered by the MIT licence.
+`assets/buildings/*.ref.png` and `*.ref2.png` are original Starsiege: Tribes textures, kept for recognition and not covered by the MIT licence.

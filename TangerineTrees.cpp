@@ -4220,7 +4220,8 @@ static void endStructureFog(const StructFogState& st) {
 // ---------------------------------------------------------------------------------------
 // Building remaster: puts remastered pixels into the engine's own building textures, keeping the engine's texture
 // name, so the stock draw and the structure-fog shader use them unchanged. Files: plugins\TangerineTrees\buildings\
-// <name>.png (master) and <name>.ref.png (the in-game original it replaces, used to recognise it).
+// <name>.png (master) and <name>.ref.png (the in-game original it replaces, used to recognise it), plus optional
+// <name>.ref2.png .. ref9.png for other copies the engine makes of the same texture (Broadside loads cold_32b twice).
 // 1.40's TextureCache (FUN_00426ba0) appends every name it creates to an array (count +0x08, names +0x18, cache at
 // Surface+0x2e4); its flush (FUN_00427050) deletes them all and bumps a generation counter. So one int read per
 // frame tells when the swaps are gone, and only names added since the last frame are inspected.
@@ -4233,7 +4234,7 @@ static unsigned gStructDraws[2] = {};  // interior draws without / with the stru
 struct BldMaster {
 	std::string name;
 	int rw, rh, mw, mh;
-	std::vector<float> ref;                 // in-game original as grey, zero mean, unit length
+	std::vector<std::vector<float>> refs;   // in-game originals (rw x rh) as grey, zero mean, unit length
 	std::vector<uint8_t> avg;               // master box-averaged to rw x rh, for the colour fit
 	std::vector<std::vector<uint8_t>> mips; // master mip chain, RGBA
 	std::vector<uint8_t> relief;            // BLD_RELIEF square, RGBA: RG = brightness slope, as height
@@ -4320,7 +4321,8 @@ static bool makeBuildingMaster(const std::string& name, const uint8_t* ref, int 
 	const uint8_t* mas, int mw, int mh, BldMaster& m) {
 	if (rw <= 0 || rh <= 0 || mw < rw || mh < rh || mw % rw || mh % rh || (mw & (mw - 1)) || (mh & (mh - 1)))
 		return false;
-	if (!greyUnit(ref, (size_t)rw * rh, m.ref)) return false;
+	m.refs.assign(1, {});
+	if (!greyUnit(ref, (size_t)rw * rh, m.refs[0])) return false;
 	m.name = name;
 	m.rw = rw; m.rh = rh; m.mw = mw; m.mh = mh;
 	m.avg.resize((size_t)rw * rh * 4);
@@ -4418,6 +4420,14 @@ static bool uploadBuildingRelief() {
 	return true;
 }
 
+// Another in-game copy of the master's texture; it must have the first reference's size.
+static bool addBuildingRef(BldMaster& m, const uint8_t* ref, int w, int h) {
+	std::vector<float> g;
+	if (w != m.rw || h != m.rh || !greyUnit(ref, (size_t)w * h, g)) return false;
+	m.refs.push_back(std::move(g));
+	return true;
+}
+
 static DWORD WINAPI buildingLoadWorker(LPVOID param) {
 	BldLoad* job = (BldLoad*)param;
 	WicSession wic;
@@ -4432,6 +4442,11 @@ static DWORD WINAPI buildingLoadWorker(LPVOID param) {
 			if (decodeImageRgbaWic(wic, job->dir + "\\" + file, ref) &&
 				decodeImageRgbaWic(wic, job->dir + "\\" + name + ".png", mas) &&
 				makeBuildingMaster(name, ref.rgba.data(), ref.w, ref.h, mas.rgba.data(), mas.w, mas.h, m)) {
+				for (int k = 2; k <= 9; ++k) {
+					CachedImage extra;
+					if (!decodeImageRgbaWic(wic, job->dir + "\\" + name + ".ref" + std::to_string(k) + ".png", extra)) break;
+					addBuildingRef(m, extra.rgba.data(), extra.w, extra.h);
+				}
 				CachedImage glow;
 				if (decodeImageRgbaWic(wic, job->dir + "\\" + name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
 					addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
@@ -4598,9 +4613,11 @@ static void tickBuildings() {
 		float bestCorr = 0.99f;
 		for (const BldMaster& m : gBldMasters) {
 			if (m.rw != w || m.rh != h) continue;
-			float c = 0.0f;
-			for (size_t i = 0; i < grey.size(); ++i) c += grey[i] * m.ref[i];
-			if (c >= bestCorr) { bestCorr = c; best = &m; }
+			for (const std::vector<float>& ref : m.refs) {
+				float c = 0.0f;
+				for (size_t i = 0; i < grey.size(); ++i) c += grey[i] * ref[i];
+				if (c >= bestCorr) { bestCorr = c; best = &m; }
+			}
 		}
 		if (!best) continue;
 		BldSwap s;

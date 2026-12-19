@@ -1225,6 +1225,38 @@ static void testOpenGL() {
 		check(swapped == 1 && w == 32 && gBldSwaps.empty() && glGetError() == GL_NO_ERROR,
 			"Buildings: after a cache flush the restore writes nothing");
 
+		// A second copy of the texture that the master's first reference does not match (Broadside's bright
+		// cold_32b): stock until the copy is added as an extra reference, then swapped.
+		{
+			GLuint copy = 0;
+			glGenTextures(1, &copy);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, copy);
+			for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
+				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			BldMaster m2;
+			const bool built = makeBuildingMaster("ext_test2", look.data(), 8, 8, mas.data(), 32, 32, m2);
+			names[0] = copy;
+			*(int*)(cache + 0x08) = 1;
+			gBldMasters.assign(1, m2);
+			gMode = 5;
+			generation = 9;
+			tickBuildings();
+			const size_t without = gBldSwaps.size();
+			const bool added = addBuildingRef(gBldMasters[0], orig[0].data(), 8, 8) &&
+				!addBuildingRef(gBldMasters[0], orig[1].data(), 4, 4);
+			generation = 10;
+			tickBuildings();
+			levelOf(copy, 0, w);
+			check(built && without == 0 && added && gBldSwaps.size() == 1 && w == 32 && unitsKept() &&
+				glGetError() == GL_NO_ERROR, "Buildings: a copy matching only an extra reference is swapped");
+			gMode = 0;
+			tickBuildings();
+			glDeleteTextures(1, &copy);
+		}
+
 		gMode = prevMode;
 		gBldSurface = NULL;
 		gBldSupported = false;
