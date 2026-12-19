@@ -951,10 +951,36 @@ static void testOpenGL() {
 		drawRelief();
 		glDisable(GL_BLEND);
 		const int markBlend = px[(64 * 128 + 32) * 4 + 3];
+		const uint8_t blendedRgb[3] = { px[(64 * 128 + 32) * 4], px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2] };
 		gBloom = bloomWas;
 		printf("  bloom mark alpha: glow %d, bloom off %d, blended %d\n", markOn, markOff, markBlend);
 		check(markOn <= 1 && markOff == 255 && markBlend == 255 && glGetError() == GL_NO_ERROR,
 			"Bloom mark: a glow core marks alpha; bloom off or a blended draw leaves it opaque");
+		// The engine sets each material's blend just before its batch, after the building's render began with the
+		// previous draw's state (Rollercoaster: blending left on, so no building marked). The flush hook re-checks.
+		auto drawBatch = [&](bool leftoverBlend, bool batchBlend) {
+			fog[0] = 1000.0f; fog[1] = 2000.0f;
+			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			if (leftoverBlend) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+			const bool ok = beginStructureFog(surf, st, true, true);
+			glEnable(GL_BLEND);
+			if (batchBlend) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			else glBlendFunc(GL_ONE, GL_ZERO);
+			if (ok) { updateStructBloomMark(); glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			glDisable(GL_BLEND);
+			glBlendFunc(GL_ONE, GL_ZERO);
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			return px[(64 * 128 + 32) * 4 + 3];
+		};
+		const int markLate = drawBatch(true, false), markLateBlend = drawBatch(false, true);
+		// A mark read as opacity would hide the blended batch: its colour must match the plain blended draw's.
+		const bool lateRgb = memcmp(&px[(64 * 128 + 32) * 4], blendedRgb, 3) == 0;
+		printf("  bloom mark per batch: replacing batch after leftover blending %d, blended batch after replacing %d "
+			"(colour %d,%d,%d, plain blended %d,%d,%d)\n", markLate, markLateBlend, px[(64 * 128 + 32) * 4],
+			px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2], blendedRgb[0], blendedRgb[1], blendedRgb[2]);
+		check(markLate <= 1 && markLateBlend == 255 && lateRgb && glGetError() == GL_NO_ERROR,
+			"Bloom mark per batch: follows the batch's own blend, not the state left before the building");
 
 		// Sun-facing relief: a wall facing the camera (identity camera, so world = eye), u running across it, height
 		// rising along u at full slope, under a white lightmap. The map's sun comes in through the planet globals. The

@@ -4886,6 +4886,31 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 // across that draw. The engine caches its active unit, so each half restores the unit it found.
 struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool relief; };
 
+// The structure program's bloom mark: whether this building may mark at all, and whether the uniform is on now.
+static bool gStructMarkable = false, gStructBloomOut = false;
+
+// A bloom mark is written as the fragment's alpha, so only where alpha lands as is: no alpha test, alpha writes on,
+// blend off or replacing (a translucent material would read the mark as its opacity).
+static bool bloomMarkAllowed() {
+	if (glIsEnabled(GL_ALPHA_TEST)) return false;
+	GLboolean mask[4] = {};
+	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+	GLint src = GL_ONE, dst = GL_ZERO;
+	if (glIsEnabled(GL_BLEND)) {
+		glGetIntegerv(GL_BLEND_SRC_ALPHA, &src);
+		glGetIntegerv(GL_BLEND_DST_ALPHA, &dst);
+	}
+	return mask[3] && src == GL_ONE && dst == GL_ZERO;
+}
+
+// Per building batch, with the structure program bound: follows the material state the engine set for this batch.
+static void updateStructBloomMark() {
+	const bool on = gStructMarkable && bloomMarkAllowed();
+	if (on == gStructBloomOut) return;
+	gStructBloomOut = on;
+	glfn.glUniform1f(gLocStructBloomOut, on ? 1.0f : 0.0f);
+}
+
 // fogSync: the world haze sync is live, so fog may turn to sky. relief: a swapped building texture may be drawn; then
 // the program also runs without a sky snapshot, with fog left at the engine's own colour.
 // shape: one shape (elevator) batch with gShapeProg instead; hazed: the batch carries the engine's haze layer.
@@ -4966,19 +4991,11 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	}
 	glfn.glUniform1f(gLocStructSunReal, sunReal ? 1.0f : 0.0f);
 	glfn.glUniform1f(gLocStructShine, gBldShine);
-	// Bloom mark only where alpha is written as is: no alpha test, alpha writes on, blend off or replacing.
-	bool bloomOut = relief && gBloom > 0.0f && !glIsEnabled(GL_ALPHA_TEST);
-	if (bloomOut) {
-		GLboolean mask[4] = {};
-		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-		GLint src = GL_ONE, dst = GL_ZERO;
-		if (glIsEnabled(GL_BLEND)) {
-			glGetIntegerv(GL_BLEND_SRC_ALPHA, &src);
-			glGetIntegerv(GL_BLEND_DST_ALPHA, &dst);
-		}
-		bloomOut = mask[3] && src == GL_ONE && dst == GL_ZERO;
-	}
-	glfn.glUniform1f(gLocStructBloomOut, bloomOut ? 1.0f : 0.0f);
+	// Bloom mark only where alpha is written as is. The state here is what the previous draw left: the engine sets
+	// each material's blend and alpha test just before its batch, so the flush hook checks again per batch.
+	gStructMarkable = relief && gBloom > 0.0f;
+	gStructBloomOut = gStructMarkable && bloomMarkAllowed();
+	glfn.glUniform1f(gLocStructBloomOut, gStructBloomOut ? 1.0f : 0.0f);
 	if (gMatUploaded != gMatVersion) {
 		glfn.glUniform4fv(gLocStructMat, 64, gMatCode);
 		gMatUploaded = gMatVersion;
@@ -5697,6 +5714,7 @@ static void tickBuildings() {
 // InteriorShape::RenderImage::render vtable hook: recolours fog only. Scoping, culling, geometry and the
 // stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
 static void* gOrigInteriorRender = NULL;
+static bool gInStructure = false; // a building is drawing with the structure program; its batches pass the flush hook
 
 static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	StructFogState st;
@@ -5733,7 +5751,9 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 		((TerrainRenderFn)gOrigInteriorRender)(self, rc);
 		return;
 	}
+	gInStructure = true;
 	((TerrainRenderFn)gOrigInteriorRender)(self, rc);
+	gInStructure = false;
 	endStructureFog(st);
 }
 
@@ -5775,6 +5795,8 @@ static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
 static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
 	int* uvs, int* colors, int* haze, int arrays) {
+	// Buildings: ITRRender::renderSurfacesOGLSP (0x004f8840) sets each material's state, then flushes here.
+	if (gInStructure) updateStructBloomMark();
 	FieldMarkState fm;
 	const bool marked = gInForceField && beginFieldMark(fm);
 	if (!gInMoveable) {
