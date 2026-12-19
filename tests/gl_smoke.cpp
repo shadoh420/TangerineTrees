@@ -938,6 +938,61 @@ static void testOpenGL() {
 		const float tint[3] = { 0.5f, 0.75f, 1.0f };
 		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
 		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
+
+		// Elevator (shape) batches: GL-lit base MODULATE plus the engine's DECAL haze layer on unit 1. The shape
+		// program keeps fixed-function vertex lighting, so an engine texture matches stock; a swapped one gets relief.
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, slope);
+		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		const unsigned char opaque[4] = { 200, 100, 60, 255 }, hazeTexel[4] = { 10, 200, 30, 128 };
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, opaque);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, hazeTexel);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+		const float diffuse[4] = { 0.8f, 0.6f, 0.4f, 1.0f }, black[4] = { 0, 0, 0, 1 }, dir[4] = { 0.3f, 0.2f, 1.0f, 0 },
+			ambient[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+		glLightfv(GL_LIGHT0, GL_DIFFUSE, diffuse);
+		glLightfv(GL_LIGHT0, GL_SPECULAR, black);
+		glLightfv(GL_LIGHT0, GL_POSITION, dir);
+		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
+		glColorMaterial(GL_FRONT, GL_AMBIENT_AND_DIFFUSE);
+		glEnable(GL_COLOR_MATERIAL);
+		glEnable(GL_LIGHT0);
+		glEnable(GL_LIGHTING);
+		glColor4f(0.9f, 0.8f, 0.7f, 1.0f);
+		glNormal3f(0.0f, 0.0f, 1.0f);
+		unsigned char refHazed[128 * 128 * 4] = {}, refBare[128 * 128 * 4] = {};
+		glDrawArrays(GL_QUADS, 0, 4);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, refHazed);
+		auto drawShape = [&](bool hazed) {
+			const bool ok = beginStructureFog(surf, st, false, true, true, hazed);
+			if (ok) { glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			return ok;
+		};
+		check(drawShape(true) && maxDiff(refHazed) <= 1, "Elevator shading: lit, hazed engine texture draws exactly as stock");
+		glDisable(GL_TEXTURE_2D); // unit 1: a batch with no haze layer
+		glDrawArrays(GL_QUADS, 0, 4);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, refBare);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, swapped);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		bool shaped = drawShape(false);
+		for (int c = 0; c < 3 && shaped; ++c)
+			shaped = abs((int)px[(64 * 128 + 32) * 4 + c] - (std::min)(255, (int)(refBare[(64 * 128 + 32) * 4 + c] * 1.5f))) <= 2;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		check(shaped && prog == 0 && glGetError() == GL_NO_ERROR,
+			"Elevator shading: swapped texture lit x1.5 at full slope, program restored, GL_NO_ERROR");
+		glDisable(GL_LIGHTING);
+		glDisable(GL_LIGHT0);
+		glDisable(GL_COLOR_MATERIAL);
+		glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); // unit 1
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 		gBldReliefTex = 0;
 		glDeleteTextures(1, &reliefTex);
 		glDeleteTextures(1, &keep7);

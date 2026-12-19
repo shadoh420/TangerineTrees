@@ -92,6 +92,13 @@ static void* const INTERIOR_RENDER_ORIG = (void*)0x0049d610;      // InteriorSha
 static const char* const GFX_HAS_VERTEX_ARRAYS = (const char*)0x00701318; // engine detected GL >= 1.1
 static const char* const GFX_USE_VERTEX_ARRAYS = (const char*)0x006c712c; // engine vertex-array switch
 static const int* const GFX_MIN_ARRAY_INDICES = (const int*)0x006c7130; // smaller batches use one blended glBegin pass per layer
+// Moveables (elevators) are DTS shapes: ShapeBase draws its main image (ShapeBase+0x2ac) through this slot, and every
+// shape batch reaches the engine's draw flush, OpenGL::Surface::drawSurfaceToBitmap, through the Surface vtable.
+static void** const SHAPE_RENDER_SLOT = (void**)0x00649ae0;       // ShapeBase::RenderImage::render vtable slot
+static void* const SHAPE_RENDER_ORIG = (void*)0x004d4a20;         // ShapeBase::RenderImage::render
+static void** const SURFACE_FLUSH_SLOT = (void**)0x006477a8;      // OpenGL::Surface vtable +0x34
+static void* const SURFACE_FLUSH_ORIG = (void*)0x00424790;        // OpenGL::Surface::drawSurfaceToBitmap
+static const void* const MOVEABLE_VTABLE = (const void*)0x0065c5bc;
 #endif
 static void* const SET_HAZE_COLOR = (void*)0x004207c0;            // GFXSurface::setHazeColor(const float rgb[3])
 static void** const TERRAIN_RENDER_STATE_PTR = (void**)0x00753d1c; // TerrainRenderState*
@@ -2148,6 +2155,40 @@ static const char* STRUCT_FRAG_SRC =
 "        fragColor.rgb = mix(fragColor.rgb, base.a < 254.5 / 255.0 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0), 0.4);\n"
 "}\n";
 
+// Shape (elevator) pass: fragment stage only, so the engine's fixed-function lighting still lights the vertices. Unit 0:
+// base MODULATE by that colour; unit 1: the engine's haze layer, DECAL. With relief 0 and no sky it is the stock draw.
+static const char* SHAPE_FRAG_SRC =
+"#version 330 compatibility\n"
+"uniform sampler2D uBase;\n"
+"uniform sampler2D uHaze;\n"
+"uniform sampler2D uSkyTex;\n"
+"uniform sampler2DArray uRelief;\n"
+"uniform float uReliefStrength;\n"
+"uniform float uBldDebug;\n"
+"uniform float uHasHaze;\n"
+"uniform float uSkyWeight;\n"
+"uniform vec2 uViewportOrigin;\n"
+"uniform vec2 uViewportSize;\n"
+"out vec4 fragColor;\n"
+"void main() {\n"
+"    vec4 base = texture(uBase, gl_TexCoord[0].xy);\n"
+"    vec4 col = base * gl_Color;\n"
+"    vec4 haze = uHasHaze > 0.5 ? texture(uHaze, gl_TexCoord[1].xy) : vec4(0.0);\n"
+"    if (uReliefStrength > 0.0 && base.a < 254.5 / 255.0) {\n"
+"        vec2 g = texture(uRelief, vec3(gl_TexCoord[0].xy, floor(254.5 - base.a * 255.0))).rg * 2.0 - 1.0;\n"
+"        col.rgb *= clamp(1.0 + uReliefStrength * 0.7071 * (g.x + g.y), 0.5, 1.5);\n"
+"    }\n"
+"    float w = smoothstep(0.80, 0.99, haze.a) * uSkyWeight;\n"
+"    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
+"    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
+"    fragColor = vec4(mix(col.rgb, mix(haze.rgb, sky, w), haze.a), col.a);\n"
+"    if (uBldDebug > 0.5)\n"
+"        fragColor.rgb = mix(fragColor.rgb, base.a < 254.5 / 255.0 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0), 0.4);\n"
+"}\n";
+
+static GLuint gShapeProg = 0;
+static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = -1, gLocShapeRelief = -1,
+	gLocShapeDebug = -1, gLocShapeHasHaze = -1;
 static GLuint gStructProg = 0;
 static GLint gLocStructHazeDist = -1;
 static GLint gLocStructVisDist = -1;
@@ -2329,19 +2370,20 @@ static GLuint compileShader(GLenum type, const char* src) {
 	return sh;
 }
 
+// vsrc NULL: fragment stage only, the vertices keep fixed-function processing (lighting).
 static GLuint buildProgram(const char* vsrc, const char* fsrc) {
-	GLuint vs = compileShader(GL_VERTEX_SHADER, vsrc);
-	if (!vs) return 0;
+	GLuint vs = vsrc ? compileShader(GL_VERTEX_SHADER, vsrc) : 0;
+	if (vsrc && !vs) return 0;
 	GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc);
 	if (!fs) {
-		glfn.glDeleteShader(vs);
+		if (vs) glfn.glDeleteShader(vs);
 		return 0;
 	}
 	GLuint prog = glfn.glCreateProgram();
-	glfn.glAttachShader(prog, vs);
+	if (vs) glfn.glAttachShader(prog, vs);
 	glfn.glAttachShader(prog, fs);
 	glfn.glLinkProgram(prog);
-	glfn.glDeleteShader(vs);
+	if (vs) glfn.glDeleteShader(vs);
 	glfn.glDeleteShader(fs);
 	GLint ok = 0;
 	glfn.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
@@ -2362,6 +2404,7 @@ static void resetGLHandlesForNewContext() {
 	dropBuildingSwaps(true); // the old context's textures are gone with it
 	gTerrainProg = 0;
 	gStructProg = 0;
+	gShapeProg = 0;
 	gVbo = 0;
 	gEbo = 0;
 	gVao = 0;
@@ -2409,6 +2452,7 @@ static void releaseGLResources() {
 	if (gGlReady) {
 		if (gTerrainProg) glfn.glDeleteProgram(gTerrainProg);
 		if (gStructProg) glfn.glDeleteProgram(gStructProg);
+		if (gShapeProg) glfn.glDeleteProgram(gShapeProg);
 		if (gVbo) glfn.glDeleteBuffers(1, &gVbo);
 		if (gEbo) glfn.glDeleteBuffers(1, &gEbo);
 		if (gVao) glfn.glDeleteVertexArrays(1, &gVao);
@@ -2585,6 +2629,23 @@ static bool ensureGLReady() {
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uLight"), 1);
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uSkyTex"), 6);
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uRelief"), 7);
+		glfn.glUseProgram((GLuint)prevProg);
+	}
+	gShapeProg = buildProgram(NULL, SHAPE_FRAG_SRC);
+	if (gShapeProg) {
+		gLocShapeSkyWeight = glfn.glGetUniformLocation(gShapeProg, "uSkyWeight");
+		gLocShapeVpOrigin = glfn.glGetUniformLocation(gShapeProg, "uViewportOrigin");
+		gLocShapeVpSize = glfn.glGetUniformLocation(gShapeProg, "uViewportSize");
+		gLocShapeRelief = glfn.glGetUniformLocation(gShapeProg, "uReliefStrength");
+		gLocShapeDebug = glfn.glGetUniformLocation(gShapeProg, "uBldDebug");
+		gLocShapeHasHaze = glfn.glGetUniformLocation(gShapeProg, "uHasHaze");
+		GLint prevProg = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+		glfn.glUseProgram(gShapeProg);
+		glfn.glUniform1i(glfn.glGetUniformLocation(gShapeProg, "uBase"), 0);
+		glfn.glUniform1i(glfn.glGetUniformLocation(gShapeProg, "uHaze"), 1);
+		glfn.glUniform1i(glfn.glGetUniformLocation(gShapeProg, "uSkyTex"), 6);
+		glfn.glUniform1i(glfn.glGetUniformLocation(gShapeProg, "uRelief"), 7);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
 
@@ -4163,9 +4224,11 @@ struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool reli
 
 // fogSync: the world haze sync is live, so fog may turn to sky. relief: a swapped building texture may be drawn; then
 // the program also runs without a sky snapshot, with fog left at the engine's own colour.
-static bool beginStructureFog(const char* surface, StructFogState& st, bool fogSync = true, bool relief = false) {
-	relief = relief && gBldReliefTex && (gBldRelief > 0.0f || gBldGlow > 0.0f);
-	if (!gGlReady || !gStructProg || wglGetCurrentContext() != gLastContext) return false;
+// shape: one shape (elevator) batch with gShapeProg instead; hazed: the batch carries the engine's haze layer.
+static bool beginStructureFog(const char* surface, StructFogState& st, bool fogSync = true, bool relief = false,
+	bool shape = false, bool hazed = false) {
+	relief = relief && gBldReliefTex && (gBldRelief > 0.0f || (gBldGlow > 0.0f && !shape));
+	if (!gGlReady || !(shape ? gShapeProg : gStructProg) || wglGetCurrentContext() != gLastContext) return false;
 	const float hazeDist = *(const float*)(surface + 0x28);
 	const float visDist = *(const float*)(surface + 0x2c);
 	const float* haze = (const float*)(surface + 0x30);
@@ -4205,6 +4268,16 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glActiveTexture((GLenum)active);
 
 	const float k = 1.0f - (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
+	if (shape) {
+		glfn.glUseProgram(gShapeProg);
+		glfn.glUniform1f(gLocShapeSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f);
+		glfn.glUniform1f(gLocShapeRelief, relief ? gBldRelief : 0.0f);
+		glfn.glUniform1f(gLocShapeDebug, gBldDebug ? 1.0f : 0.0f);
+		glfn.glUniform1f(gLocShapeHasHaze, hazed ? 1.0f : 0.0f);
+		glfn.glUniform2f(gLocShapeVpOrigin, (float)vp[0], (float)vp[1]);
+		glfn.glUniform2f(gLocShapeVpSize, (float)vp[2], (float)vp[3]);
+		return true;
+	}
 	glfn.glUseProgram(gStructProg);
 	glfn.glUniform1f(gLocStructHazeDist, hazeDist);
 	glfn.glUniform1f(gLocStructVisDist, visDist);
@@ -4246,6 +4319,7 @@ static const char* gBldSurface = NULL; // OpenGL::Surface, taken from the interi
 static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
+static unsigned gShapeDraws[2] = {};   // elevator batches without / with the shape shader, since the last Info
 
 // Only the references of every master stay loaded. Tribes has a 2 GB address space and all 170 decoded masters took
 // 820 MB of it, which starved the terrain's own decode (it crashed AntHill). A master is decoded on a worker thread
@@ -4885,6 +4959,54 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	}
 	((TerrainRenderFn)gOrigInteriorRender)(self, rc);
 	endStructureFog(st);
+}
+
+// Moveables (elevators) carry building textures but are shapes, drawn with the engine's GL lighting. While one renders,
+// each batch it flushes goes through the shape program; every other draw, and every batch that is not a single opaque
+// MODULATE layer plus the optional haze layer (shadows, translucency), stays stock.
+static void* gOrigShapeRender = NULL;
+static void* gOrigSurfaceFlush = NULL;
+static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false;
+typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
+	int* colors, int* haze, int arrays);
+
+static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
+	// The main image sits at ShapeBase+0x2ac; Car keeps an array of these images elsewhere, so check the owner.
+	gShapeFogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
+	gShapeRelief = gBldReliefTex && !gBldSwaps.empty();
+	const char* surface = rc ? *(const char* const*)rc : NULL;
+	const char* camera = rc ? *((const char* const*)rc + 1) : NULL;
+	if (!self || *(void* const*)((const char*)self - 0x2ac) != MOVEABLE_VTABLE || gMode != 5 ||
+		!(gShapeFogSync || gShapeRelief) || !*GFX_HAS_VERTEX_ARRAYS || !*GFX_USE_VERTEX_ARRAYS ||
+		*GFX_MIN_ARRAY_INDICES > 0 || !surface || !camera || *(const int*)(camera + 0x04) != 0 ||
+		(*(void* const* const*)surface)[0x144 / 4] != SET_DEPTH_MODE || glIsEnabled(GL_FOG)) {
+		((TerrainRenderFn)gOrigShapeRender)(self, rc);
+		return;
+	}
+	gInMoveable = true;
+	((TerrainRenderFn)gOrigShapeRender)(self, rc);
+	gInMoveable = false;
+}
+
+// OpenGL::Surface::drawSurfaceToBitmap (0x00424790): uvs = four texcoord arrays {count, cap, -, -, data}, haze = the
+// per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
+static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
+	int* uvs, int* colors, int* haze, int arrays) {
+	if (!gInMoveable) {
+		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+		return;
+	}
+	const char* s = (const char*)self;
+	int layers = *(const int*)(s + 0x244) == *(const int*)(s + 0x180);
+	for (int i = 0; i < 4; ++i) layers += uvs[i * 5] != 0;
+	bool hazed = false;
+	for (int i = 0; i < haze[0] && !hazed; ++i) hazed = ((const float*)haze[4])[i] != 1.0f;
+	StructFogState st;
+	const bool active = layers == 1 && *(const int*)(s + 0x264) == 1 /* MODULATE */ && *(const int*)(s + 0x154) == 0 &&
+		*(const int*)(s + 0x170) >= 2 && beginStructureFog(s, st, gShapeFogSync, gShapeRelief, true, hazed);
+	++gShapeDraws[active ? 1 : 0];
+	((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+	if (active) endStructureFog(st);
 }
 
 // ITRInstance::setDetailByPixels (0x004f3890, "Box3F::contains" in the export) picks an interior's detail level from
@@ -6052,12 +6174,13 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		decodedMb += decodedBytes(m);
 	}
 	snprintf(line, sizeof(line), "  Buildings: %s | masters=%d decoded=%d (%d MB, %d queued) swapped=%d | engine names "
-		"scanned=%d | relief %.2f %s, glow %.2f on %d | detail range x%.1f%s | interior draws stock=%u shader=%u",
+		"scanned=%d | relief %.2f %s, glow %.2f on %d | detail range x%.1f%s | interior draws stock=%u shader=%u | elevator batches stock=%u shader=%u",
 		!gBldSupported ? "unavailable" : gBldEnabled ? "on" : "off", (int)gBldMasters.size(), decoded,
 		(int)(decodedMb >> 20), (int)gBldPending.size(), (int)gBldSwaps.size(),
 		gBldScanned, gBldRelief, gBldReliefTex ? "uploaded" : gBldReliefFailed ? "failed" : "pending",
 		gBldGlow, (int)std::count_if(gBldMasters.begin(), gBldMasters.end(), [](const BldMaster& m) { return m.glow; }),
-		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1]);
+		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1],
+		gShapeDraws[0], gShapeDraws[1]);
 	print("%s", line);
 	if (!gBldLoaded) {
 		if (gBldLoad)
@@ -6067,7 +6190,7 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 			snprintf(line, sizeof(line), "  Buildings loading: not started");
 		print("%s", line);
 	}
-	gStructDraws[0] = gStructDraws[1] = 0;
+	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
 	return "True";
 }
 
@@ -6175,6 +6298,16 @@ static void setup() {
 	if (!isInteriorHookSupported() ||
 		installHook(INTERIOR_RENDER_SLOT, (void*)hookInteriorRender, gOrigInteriorRender) == HookFailed)
 		print("TangerineTrees: structure sky fog unavailable; structures keep the flat haze colour.");
+	// Elevators: the flush hook first, so the render hook never flags a draw nothing will handle.
+	static const BYTE shapeFn[12] = { 0x8b, 0x44, 0x24, 0x04, 0xd9, 0xe8, 0x83, 0xec, 0x28, 0x53, 0x55, 0x56 };
+	static const BYTE flushFn12[12] = { 0x83, 0xec, 0x28, 0x8b, 0x44, 0x24, 0x34, 0x8b, 0x00, 0x83, 0x05, 0x78 };
+	if (!gOrigInteriorRender || !isReadableMemoryRange(SHAPE_RENDER_ORIG, 12) ||
+		!isReadableMemoryRange(SURFACE_FLUSH_ORIG, 12) || !isReadableMemoryRange(SHAPE_RENDER_SLOT, sizeof(void*)) ||
+		!isReadableMemoryRange(SURFACE_FLUSH_SLOT, sizeof(void*)) || memcmp(SHAPE_RENDER_ORIG, shapeFn, 12) != 0 ||
+		memcmp(SURFACE_FLUSH_ORIG, flushFn12, 12) != 0 ||
+		installHook(SURFACE_FLUSH_SLOT, (void*)hookSurfaceFlush, gOrigSurfaceFlush) == HookFailed ||
+		installHook(SHAPE_RENDER_SLOT, (void*)hookShapeRender, gOrigShapeRender) == HookFailed)
+		print("TangerineTrees: elevator shading unavailable; elevators draw stock.");
 	gBldDetailPatched = patchDetailCall();
 	if (!gBldDetailPatched) print("TangerineTrees: building detail range unavailable on this Tribes.exe.");
 	// Building remaster: the texture cache's flush (generation counter, name count) and bind (Surface+0x2e4).
