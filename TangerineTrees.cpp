@@ -290,7 +290,6 @@ typedef void(APIENTRY* PFNGLUNIFORM1IPROC)(GLint, GLint);
 typedef void(APIENTRY* PFNGLUNIFORM2FPROC)(GLint, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM3FPROC)(GLint, GLfloat, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM4FVPROC)(GLint, GLsizei, const GLfloat*);
-typedef void(APIENTRY* PFNGLUNIFORMMATRIX4FVPROC)(GLint, GLsizei, GLboolean, const GLfloat*);
 typedef void(APIENTRY* PFNGLACTIVETEXTUREPROC)(GLenum);
 typedef void(APIENTRY* PFNGLBINDSAMPLERPROC)(GLuint, GLuint);
 typedef void(APIENTRY* PFNGLBLENDFUNCSEPARATEPROC)(GLenum, GLenum, GLenum, GLenum);
@@ -338,8 +337,7 @@ struct GLFuncs {
 	PFNGLUNIFORM1IPROC glUniform1i;
 	PFNGLUNIFORM2FPROC glUniform2f;
 	PFNGLUNIFORM3FPROC glUniform3f;
-	PFNGLUNIFORM4FVPROC glUniform4fv;             // optional: building anti-tiling
-	PFNGLUNIFORMMATRIX4FVPROC glUniformMatrix4fv; // optional: building anti-tiling
+	PFNGLUNIFORM4FVPROC glUniform4fv; // optional: building anti-tiling
 	PFNGLACTIVETEXTUREPROC glActiveTexture;
 	PFNGLBINDSAMPLERPROC glBindSampler;
 	PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate;
@@ -418,7 +416,6 @@ static bool loadGLFuncs() {
 	LOAD_GL(glUniform2f, PFNGLUNIFORM2FPROC);
 	LOAD_GL(glUniform3f, PFNGLUNIFORM3FPROC);
 	LOAD_GL(glUniform4fv, PFNGLUNIFORM4FVPROC);
-	LOAD_GL(glUniformMatrix4fv, PFNGLUNIFORMMATRIX4FVPROC);
 	LOAD_GL(glActiveTexture, PFNGLACTIVETEXTUREPROC);
 	LOAD_GL(glBindSampler, PFNGLBINDSAMPLERPROC);
 	LOAD_GL(glBlendFuncSeparate, PFNGLBLENDFUNCSEPARATEPROC);
@@ -2102,20 +2099,20 @@ static const char* STRUCT_VERT_SRC =
 "#version 330 compatibility\n"
 "uniform float uHazeDist;\n"
 "uniform float uVisDist;\n"
-"uniform mat4 uWorldView;\n" // the world view matrix as the building's draw began, for anti-tiling
 "out vec2 vBaseUv;\n"
 "out vec2 vLightUv;\n"
 "out float vVis;\n"
-"out vec3 vWorld;\n"
-"flat out vec3 vOrigin;\n"
+// For anti-tiling: the building's own vertex position (exact, whatever the camera does) and the eye-space one
+// (small numbers near the camera, so its screen derivatives are precise).
+"out vec3 vLocal;\n"
+"out vec3 vEye;\n"
 "void main() {\n"
 "    gl_Position = ftransform();\n" // depth-identical to fixed-function passes
 "    vBaseUv = gl_MultiTexCoord0.xy;\n"
 "    vLightUv = gl_MultiTexCoord1.xy;\n"
-"    mat4 toWorld = inverse(uWorldView) * gl_ModelViewMatrix;\n"
-"    vWorld = (toWorld * vec4(gl_Vertex.xyz, 1.0)).xyz;\n"
-"    vOrigin = toWorld[3].xyz;\n" // where this copy of the building stands
-"    float d = length((gl_ModelViewMatrix * vec4(gl_Vertex.xyz, 1.0)).xyz);\n"
+"    vLocal = gl_Vertex.xyz;\n"
+"    vEye = (gl_ModelViewMatrix * vec4(gl_Vertex.xyz, 1.0)).xyz;\n"
+"    float d = length(vEye);\n"
 "    float u = clamp((uVisDist - d) / (uVisDist - uHazeDist), 0.0, 1.0);\n"
 "    vVis = u * u;\n"
 "}\n";
@@ -2138,11 +2135,12 @@ static const char* STRUCT_FRAG_SRC =
 "uniform int uAtCount;\n"
 "uniform vec4 uAtKey[16];\n"
 "uniform vec4 uAtInfo[16];\n"
+"uniform float uAtSeed;\n" // 0..1020, one per copy of a building: copies share texture coordinates
 "in vec2 vBaseUv;\n"
 "in vec2 vLightUv;\n"
 "in float vVis;\n"
-"in vec3 vWorld;\n"
-"flat in vec3 vOrigin;\n"
+"in vec3 vLocal;\n"
+"in vec3 vEye;\n"
 "out vec4 fragColor;\n"
 "float atHash(vec2 p) {\n"
 "    uvec2 q = uvec2(ivec2(floor(p)) + 65536);\n"
@@ -2187,7 +2185,7 @@ static const char* STRUCT_FRAG_SRC =
 "    bool fixedLines = lock.x + lock.y > 1.5;\n"
 "    if (frame.x > 0.0 || fixedLines) {\n"
 "        vec2 cell = floor(vBaseUv), f = vBaseUv - cell;\n"
-"        float h = atHash(cell + 17.0 + 7.0 * floor(vOrigin.xy) + floor(vOrigin.z)), k = floor(h * 8.0);\n"
+"        float h = atHash(cell + 17.0 + 7.0 * uAtSeed), k = floor(h * 8.0);\n"
 "        if (abs(frame.x - frame.y) > 0.0001) k = 2.0 * floor(k * 0.5);\n" // not square: no quarter turns
 "        mat2 m = atTurn(k);\n"
 "        if (fixedLines) m = atAllowedTurn(h, turns);\n"
@@ -2201,7 +2199,13 @@ static const char* STRUCT_FRAG_SRC =
 "    }\n"
 "    vec2 free = 1.0 - lock;\n"
 "    float tiles = sqrt(abs(dx.x * dy.y - dx.y * dy.x) / max(length(cross(wx, wy)), 1e-12));\n" // tiles per world unit
-"    float l = atNoise(vWorld * tiles * 1.4) * 8.0, ia = floor(l), f = fract(l);\n" // patches about half a tile across
+// Patches about half a tile across. The scale comes from screen derivatives, which carry rounding errors of a few
+// tenths of a percent at Tribes' texture coordinates: used directly it moved patches every frame. Blending the two
+// whole octaves around it makes an error that small move nothing visible.
+"    float o = log2(tiles * 1.4), oc = floor(o);\n"
+"    vec3 p = vLocal + uAtSeed * vec3(5.0, 11.0, 3.0);\n"
+"    float n = mix(atNoise(p * exp2(oc) + 31.0 * oc), atNoise(p * exp2(oc + 1.0) + 31.0 * (oc + 1.0)), o - oc);\n"
+"    float l = n * 8.0, ia = floor(l), f = fract(l);\n"
 "    bool turn = lock.x + lock.y < 0.5;\n"
 "    vec4 s[2], r[2];\n"
 "    for (int i = 0; i < 2; i++) {\n"
@@ -2222,7 +2226,7 @@ static const char* STRUCT_FRAG_SRC =
 "void main() {\n"
 "    vec4 base = texture(uBase, vBaseUv);\n"
 "    vec2 dx = dFdx(vBaseUv), dy = dFdy(vBaseUv);\n"
-"    vec3 wx = dFdx(vWorld), wy = dFdy(vWorld);\n"
+"    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
 "    vec4 light = texture(uLight, vLightUv);\n"
 "    float vis = clamp(vVis, 0.0, 1.0);\n"
 "    // A swapped building texture carries alpha 254 - layer; the engine's own textures are opaque (255).\n"
@@ -2302,8 +2306,9 @@ static GLint gLocStructVpSize = -1;
 static GLint gLocStructReliefStrength = -1;
 static GLint gLocStructGlowStrength = -1;
 static GLint gLocStructBldDebug = -1;
-static GLint gLocStructWorldView = -1, gLocStructAtCount = -1, gLocStructAtKey = -1, gLocStructAtInfo = -1;
+static GLint gLocStructAtSeed = -1, gLocStructAtCount = -1, gLocStructAtKey = -1, gLocStructAtInfo = -1;
 static bool gAntiTile = true;      // TangerineTrees::SetAntiTile
+static float gAtSeed = 0.0f;       // the building being drawn, 0..1020: copies vary apart
 static int gAtCount = 0;           // decoded masters from antitile.csv that hold a relief layer (at most 16)
 static float gAtKey[16 * 4], gAtInfo[16 * 4];
 static bool gBldDebug = false;     // TangerineTrees::SetBuildingDebug
@@ -2739,7 +2744,7 @@ static bool ensureGLReady() {
 		gLocStructReliefStrength = glfn.glGetUniformLocation(gStructProg, "uReliefStrength");
 		gLocStructGlowStrength = glfn.glGetUniformLocation(gStructProg, "uGlowStrength");
 		gLocStructBldDebug = glfn.glGetUniformLocation(gStructProg, "uBldDebug");
-		gLocStructWorldView = glfn.glGetUniformLocation(gStructProg, "uWorldView");
+		gLocStructAtSeed = glfn.glGetUniformLocation(gStructProg, "uAtSeed");
 		gLocStructAtCount = glfn.glGetUniformLocation(gStructProg, "uAtCount");
 		gLocStructAtKey = glfn.glGetUniformLocation(gStructProg, "uAtKey");
 		gLocStructAtInfo = glfn.glGetUniformLocation(gStructProg, "uAtInfo");
@@ -4505,7 +4510,7 @@ struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool reli
 // shape: one shape (elevator) batch with gShapeProg instead; hazed: the batch carries the engine's haze layer.
 static bool beginStructureFog(const char* surface, StructFogState& st, bool fogSync = true, bool relief = false,
 	bool shape = false, bool hazed = false) {
-	const bool antiTile = !shape && gAntiTile && gAtCount > 0 && glfn.glUniform4fv && glfn.glUniformMatrix4fv;
+	const bool antiTile = !shape && gAntiTile && gAtCount > 0 && glfn.glUniform4fv;
 	relief = relief && gBldReliefTex && (gBldRelief > 0.0f || (gBldGlow > 0.0f && !shape) || antiTile);
 	if (!gGlReady || !(shape ? gShapeProg : gStructProg) || wglGetCurrentContext() != gLastContext) return false;
 	const float hazeDist = *(const float*)(surface + 0x28);
@@ -4567,9 +4572,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glUniform1f(gLocStructBldDebug, gBldDebug ? 1.0f : 0.0f);
 	glfn.glUniform1i(gLocStructAtCount, relief && antiTile ? gAtCount : 0);
 	if (relief && antiTile) {
-		float view[16]; // the world view matrix: the engine sets each building's own transform inside its draw
-		glGetFloatv(GL_MODELVIEW_MATRIX, view);
-		glfn.glUniformMatrix4fv(gLocStructWorldView, 1, GL_FALSE, view);
+		glfn.glUniform1f(gLocStructAtSeed, gAtSeed);
 		glfn.glUniform4fv(gLocStructAtKey, gAtCount, gAtKey);
 		glfn.glUniform4fv(gLocStructAtInfo, gAtCount, gAtInfo);
 	}
@@ -5235,6 +5238,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	StructFogState st;
 	bool active = false;
 	if (rc) gBldSurface = *(const char* const*)rc;
+	gAtSeed = (float)(((uintptr_t)self >> 4) % 1021); // each building keeps its render image while it exists
 	// With the camera inside a building the engine draws that building before the terrain, so the sky has to be
 	// sampled and the haze bank drawn here: at the terrain it would be painted over the walls.
 	if (self && rc && gBackdrop == BackdropPending && gMode == 5 && gHasTileArray && gSkyBlend > 0.001f) {

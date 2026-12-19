@@ -964,10 +964,46 @@ static void testOpenGL() {
 			gAntiTile = false;
 			const bool off = drawRelief() && maxDiff(plain) == 0;
 			gAntiTile = true;
+			// Plain stone (blend path) at Tribes-sized world and texture coordinates, the camera moved 1/2000 of a
+			// unit: no patch may move. The first port took its scale from rounding-prone derivatives and flickered.
+			// An oblique wall in a narrow perspective view (as 2500 px across a 90 degree view would show it).
+			const float bigVerts[4][4] = { { 960, 1180, 270, 9 }, { 1040, 1180, 230, 9 }, { 1040, 1220, 230, 9 }, { 960, 1220, 270, 9 } };
+			const float bigUvs[4][2] = { { 300, 40 }, { 316, 40 }, { 316, 48 }, { 300, 48 } }, blend[4] = { 0, 0, 0, 1 };
+			memcpy(gAtInfo, blend, sizeof(blend));
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			glVertexPointer(3, GL_FLOAT, 16, bigVerts);
+			glTexCoordPointer(2, GL_FLOAT, 0, bigUvs);
+			glMatrixMode(GL_PROJECTION);
+			glPushMatrix();
+			glLoadIdentity();
+			glFrustum(-0.05, 0.05, -0.05, 0.05, 1.0, 5000.0);
+			glMatrixMode(GL_MODELVIEW);
+			glPushMatrix();
+			glLoadIdentity();
+			glTranslatef(-1000.3f, -1200.7f, -330.2f);
+			drawRelief();
+			memcpy(plain, px, sizeof(plain));
+			glLoadIdentity();
+			glTranslatef(-1000.3005f, -1200.7f, -330.2f);
+			drawRelief();
+			glPopMatrix();
+			glMatrixMode(GL_PROJECTION);
+			glPopMatrix();
+			glMatrixMode(GL_MODELVIEW);
+			int jumps = 0;
+			for (int i = 0; i < 128 * 128; ++i)
+				for (int c = 0; c < 3; ++c)
+					if (abs((int)px[i * 4 + c] - (int)plain[i * 4 + c]) > 24) { ++jumps; break; }
+			printf("  anti-tiling flicker: %d of %d pixels jump\n", jumps, 128 * 128);
+			glVertexPointer(3, GL_FLOAT, 16, verts);
 			gAtCount = 0;
 			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 			check(turned && off && glGetError() == GL_NO_ERROR,
 				"Building anti-tiling: a listed texture's repeats turn; SetAntiTile(0) draws exactly as before");
+			check(jumps <= 2, "Building anti-tiling: plain stone holds still when the camera moves a hair at Tribes coordinates");
 		}
 
 		// Elevator (shape) batches: GL-lit base MODULATE plus the engine's DECAL haze layer on unit 1. The shape
