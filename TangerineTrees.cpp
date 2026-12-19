@@ -2150,6 +2150,8 @@ static GLint gLocStructGlowStrength = -1;
 static GLuint gBldReliefTex = 0;   // TEX_ID_BLDRELIEF once uploaded
 static float gBldRelief = 1.0f;    // TangerineTrees::SetBuildingRelief
 static float gBldGlow = 1.0f;      // TangerineTrees::SetBuildingGlow
+static float gBldDetailRange = 6.0f; // TangerineTrees::SetBuildingDetail: each interior detail level kept to k x its range
+static bool gBldDetailPatched = false;
 
 static HGLRC gLastContext = NULL;
 static bool gGlReady = false;
@@ -4670,6 +4672,32 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	((TerrainRenderFn)gOrigInteriorRender)(self, rc);
 	endStructureFog(st);
 }
+
+// ITRInstance::setDetailByPixels (0x004f3890, "Box3F::contains" in the export) picks an interior's detail level from
+// its size on screen and relights it at each change. The size comes from the depth of the base's centre along the view,
+// so near a big base the level, and its lighting, flip as the camera moves or turns. Its one call, in
+// InteriorShape::RenderImage::render, is redirected here; scaling the size keeps every level to k times its range.
+static void* const ITR_DETAIL_BY_PIXELS = (void*)0x004f3890;
+static BYTE* const ITR_DETAIL_CALL = (BYTE*)0x0049db11; // e8 rel32, after fstp [esp] of the pixel size
+typedef void(__fastcall* DetailByPixelsFn)(void* itr, void* edx, float pixels);
+
+static void __fastcall hookDetailByPixels(void* itr, void* edx, float pixels) {
+	if (gMode == 5) pixels *= gBldDetailRange;
+	((DetailByPixelsFn)ITR_DETAIL_BY_PIXELS)(itr, edx, pixels);
+}
+
+static bool patchDetailCall() {
+	static const BYTE before[3] = { 0xd9, 0x1c, 0x24 };
+	BYTE* call = ITR_DETAIL_CALL;
+	if (!isReadableMemoryRange(call - 3, 8) || memcmp(call - 3, before, 3) != 0 || call[0] != 0xe8) return false;
+	if ((BYTE*)ITR_DETAIL_BY_PIXELS != call + 5 + *(const int32_t*)(call + 1)) return false;
+	DWORD previous, ignored;
+	if (!VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &previous)) return false;
+	*(int32_t*)(call + 1) = (int32_t)((BYTE*)hookDetailByPixels - (call + 5)); // setup runs at a frame's end, between draws
+	VirtualProtect(call + 1, 4, previous, &ignored);
+	FlushInstructionCache(GetCurrentProcess(), call, 5);
+	return true;
+}
 #endif
 
 // ---------------------------------------------------------------------------------------
@@ -5234,6 +5262,16 @@ static const char* __cdecl cmdSetBuildingGlow(void*, int, int argc, const char**
 	return "True";
 }
 
+static const char* __cdecl cmdSetBuildingDetail(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 1.0f || v > 64.0f) return "False";
+	gBldDetailRange = v; // 1 = stock; levels change at the next draw
+	char text[32];
+	snprintf(text, sizeof(text), "%.2f", gBldDetailRange);
+	print("TangerineTrees: building detail range = x%s", text);
+	return "True";
+}
+
 static const char* __cdecl cmdDumpTextures(void*, int, int, const char**) {
 	gDumpTexturesPending = true; // GL work waits for the next frame
 	return "True";
@@ -5785,11 +5823,11 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gLastTrsHazeDist, gLastTrsVisDist, gStats.lastRenderMs);
 	print("%s", line);
 	snprintf(line, sizeof(line), "  Buildings: %s | masters=%d swapped=%d | engine names scanned=%d | "
-		"relief %.2f %s, glow %.2f on %d | interior draws stock=%u shader=%u",
+		"relief %.2f %s, glow %.2f on %d | detail range x%.1f%s | interior draws stock=%u shader=%u",
 		!gBldSupported ? "unavailable" : gBldEnabled ? "on" : "off", (int)gBldMasters.size(), (int)gBldSwaps.size(),
 		gBldScanned, gBldRelief, gBldReliefTex ? "uploaded" : gBldReliefFailed ? "failed" : "pending",
 		gBldGlow, (int)std::count_if(gBldMasters.begin(), gBldMasters.end(), [](const BldMaster& m) { return m.glow; }),
-		gStructDraws[0], gStructDraws[1]);
+		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1]);
 	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = 0;
 	return "True";
@@ -5841,6 +5879,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildings", cmdSetBuildings, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingRelief", cmdSetBuildingRelief, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingGlow", cmdSetBuildingGlow, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);
@@ -5897,6 +5936,8 @@ static void setup() {
 	if (!isInteriorHookSupported() ||
 		installHook(INTERIOR_RENDER_SLOT, (void*)hookInteriorRender, gOrigInteriorRender) == HookFailed)
 		print("TangerineTrees: structure sky fog unavailable; structures keep the flat haze colour.");
+	gBldDetailPatched = patchDetailCall();
+	if (!gBldDetailPatched) print("TangerineTrees: building detail range unavailable on this Tribes.exe.");
 	// Building remaster: the texture cache's flush (generation counter, name count) and bind (Surface+0x2e4).
 	static const BYTE flushFn[13] = { 0x83, 0x05, 0x54, 0x73, 0x6c, 0x00, 0x01, 0x56, 0x8b, 0xf1, 0x8b, 0x46, 0x08 };
 	static const BYTE bindFn[13] = { 0x53, 0x55, 0x8b, 0x6c, 0x24, 0x0c, 0x56, 0x8b, 0xb5, 0xe4, 0x02, 0x00, 0x00 };
