@@ -1608,7 +1608,10 @@ static void testOpenGL() {
 		glfn.glUseProgram(gTerrainProg);
 		while (glGetError() != GL_NO_ERROR) {}
 
+		const float sharpenWas = gSharpen;
+		gSharpen = 0.0f; // FXAA alone here; sharpening has its own check below
 		applyFxaa(0, 0, 128, 128);
+		gSharpen = sharpenWas;
 		const GLenum err = glGetError();
 		GLint prog = 0, act = 0, tex7 = 0, vp[4] = {}, depthMask = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -1633,6 +1636,59 @@ static void testOpenGL() {
 		check(prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && tex7 == (GLint)sentinel && enables && depthMask &&
 			vp[0] == 0 && vp[2] == 128 && vp[3] == 128, "FXAA: program, texture unit, binding, enables and viewport restored");
 		glDeleteTextures(1, &sentinel);
+
+		// Sharpening: a faint one-pixel line (153 on 128) gains contrast on both sides; flat grey stays exact; strength 0
+		// draws nothing. Then FXAA and sharpening together keep the edge's intermediate pixels and restore state.
+		const bool fxaaWas = gFxaa;
+		static uint8_t line[128 * 128 * 4];
+		auto drawLine = [&]() {
+			glClearColor(128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(64, 0, 1, 128);
+			glClearColor(153.0f / 255.0f, 153.0f / 255.0f, 153.0f / 255.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glDisable(GL_SCISSOR_TEST);
+		};
+		gFxaa = false;
+		gSharpen = 0.0f;
+		drawLine();
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		const int offLine = line[(64 * 128 + 64) * 4], offSide = line[(64 * 128 + 63) * 4];
+		gSharpen = 0.5f;
+		drawLine();
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		const int onLine = line[(64 * 128 + 64) * 4], onLeft = line[(64 * 128 + 63) * 4], onRight = line[(64 * 128 + 65) * 4];
+		const int onFlat = line[(64 * 128 + 20) * 4];
+		printf("  sharpen 0.5: line %d (off %d), sides %d/%d (off %d), flat %d\n", onLine, offLine, onLeft, onRight, offSide, onFlat);
+		check(offLine == 153 && offSide == 128 && onLine >= 160 && onLeft <= 124 && onRight <= 124 && onFlat == 128 &&
+			glGetError() == GL_NO_ERROR, "Sharpen: faint detail gains contrast, flat areas exact, strength 0 unchanged");
+
+		gFxaa = true;
+		gSharpen = 0.3f;
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor3f(1.0f, 1.0f, 1.0f);
+		glBegin(GL_QUADS);
+		glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 0.13f); glVertex2f(-1.0f, -0.17f);
+		glEnd();
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glfn.glUseProgram(gTerrainProg);
+		applyFxaa(0, 0, 128, 128);
+		GLint prog2 = 0, act2 = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog2);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act2);
+		glfn.glUseProgram(0);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, after);
+		printf("  FXAA + sharpen 0.3: edge pixels between black and white %d\n", mids(after));
+		check(gSharpProg != 0 && mids(after) >= 64 && after[(2 * 128 + 2) * 4] == 255 && after[(125 * 128 + 125) * 4] == 0 &&
+			prog2 == (GLint)gTerrainProg && act2 == GL_TEXTURE3 && glGetError() == GL_NO_ERROR,
+			"FXAA + sharpen: the edge stays smoothed, flat areas exact, program and texture unit restored");
+		gFxaa = fxaaWas;
+		gSharpen = sharpenWas;
 	}
 
 	// Terrain drop: ground rising through a building floor as at the Raindance bridge's south end (measured from the map:

@@ -2502,6 +2502,10 @@ static GLuint gFxaaProg = 0;
 static bool gFxaaFailed = false;      // shader failed on this context: stay stock
 static GLint gFxaaTexW = 0, gFxaaTexH = 0; // TEX_ID_FXAA's allocated size
 static GLint gLocFxaaTex = -1, gLocFxaaRcp = -1, gLocFxaaOrigin = -1;
+static float gSharpen = 0.3f;          // contrast-adaptive sharpening after FXAA, 0..1 (0 = off)
+static GLuint gSharpProg = 0;
+static bool gSharpFailed = false;
+static GLint gLocSharpTex = -1, gLocSharpRcp = -1, gLocSharpOrigin = -1, gLocSharpAmount = -1;
 static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
 static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
@@ -2642,6 +2646,8 @@ static void resetGLHandlesForNewContext() {
 	gSceneValid = false;
 	gFxaaProg = 0;
 	gFxaaFailed = false;
+	gSharpProg = 0;
+	gSharpFailed = false;
 	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
@@ -2693,6 +2699,7 @@ static void releaseGLResources() {
 		}
 		if (gMapNormalsEpoch) glDeleteTextures(1, &TEX_ID_MAPNORMALS);
 		if (gFxaaProg) glfn.glDeleteProgram(gFxaaProg);
+		if (gSharpProg) glfn.glDeleteProgram(gSharpProg);
 		if (gFxaaTexW) glDeleteTextures(1, &TEX_ID_FXAA);
 		if (glfn.hasPbo && (gSkyPbo[0] || gSkyPbo[1])) glfn.glDeleteBuffers(2, gSkyPbo);
 	}
@@ -4046,6 +4053,46 @@ static const char* kFxaaFS =
 "    fragColor = vec4(texture(uTex, uv + (horz ? vec2(0.0, stepLen) : vec2(stepLen, 0.0)) * o).rgb, 1.0);\n"
 "}\n";
 
+// Sharpening after FXAA (or alone): the contrast-adaptive kernel of AMD FidelityFX CAS (MIT licence,
+// GPUOpen-Effects/FidelityFX-CAS, ffx_cas.h, the non-scaling path). Each channel's negative cross weight shrinks as the
+// 3x3 neighbourhood nears black or white, so flat areas stay exact and strong edges (FXAA's, a glow's) gain no halo.
+static const char* kSharpFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform vec2 uRcp;\n"
+"uniform vec2 uOrigin;\n"
+"uniform float uSharp;\n" // 0..1
+"out vec4 fragColor;\n"
+"vec3 at(vec2 uv, int x, int y) { return texture(uTex, uv + vec2(x, y) * uRcp).rgb; }\n"
+"void main() {\n"
+"    vec2 uv = (gl_FragCoord.xy - uOrigin) * uRcp;\n"
+"    vec3 a = at(uv, -1, 1), b = at(uv, 0, 1), c = at(uv, 1, 1);\n"
+"    vec3 d = at(uv, -1, 0), e = at(uv, 0, 0), f = at(uv, 1, 0);\n"
+"    vec3 g = at(uv, -1, -1), h = at(uv, 0, -1), i = at(uv, 1, -1);\n"
+"    vec3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);\n"
+"    mn += min(mn, min(min(a, c), min(g, i)));\n"
+"    mx += max(mx, max(max(a, c), max(g, i)));\n"
+"    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));\n"
+"    vec3 w = amp * (-1.0 / mix(8.0, 5.0, uSharp));\n"
+"    fragColor = vec4(clamp((e + w * (b + d + f + h)) / (1.0 + 4.0 * w), 0.0, 1.0), 1.0);\n"
+"}\n";
+
+static bool ensureSharpen() {
+	if (gSharpProg) return true;
+	if (gSharpFailed) return false;
+	gSharpProg = buildProgram(kFxaaVS, kSharpFS);
+	if (!gSharpProg) {
+		gSharpFailed = true;
+		print("TangerineTrees: sharpening unavailable on this driver.");
+		return false;
+	}
+	gLocSharpTex = glfn.glGetUniformLocation(gSharpProg, "uTex");
+	gLocSharpRcp = glfn.glGetUniformLocation(gSharpProg, "uRcp");
+	gLocSharpOrigin = glfn.glGetUniformLocation(gSharpProg, "uOrigin");
+	gLocSharpAmount = glfn.glGetUniformLocation(gSharpProg, "uSharp");
+	return true;
+}
+
 static bool ensureFxaa() {
 	if (gFxaaProg) return true;
 	if (gFxaaFailed) return false;
@@ -4061,10 +4108,11 @@ static bool ensureFxaa() {
 	return true;
 }
 
-// Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer.
-// Restores every state it touches.
+// Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
+// FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result. Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
-	if (w < 16 || h < 16 || !ensureFxaa()) return;
+	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
+	if (w < 16 || h < 16 || !(fxaa || sharpen)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -4102,7 +4150,6 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 
 	// Draw it back filtered: no depth, blend or test of any kind; colour only, alpha kept.
 	glDisable(GL_DEPTH_TEST);
@@ -4119,17 +4166,32 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
 	glViewport(x, y, w, h);
-	glfn.glUseProgram(gFxaaProg);
 	glfn.glBindVertexArray(0);
-	glfn.glUniform1i(gLocFxaaTex, 7);
-	glfn.glUniform2f(gLocFxaaRcp, 1.0f / (float)w, 1.0f / (float)h);
-	glfn.glUniform2f(gLocFxaaOrigin, (float)x, (float)y);
-	glBegin(GL_QUADS);
-	glVertex2f(-1.0f, -1.0f);
-	glVertex2f(1.0f, -1.0f);
-	glVertex2f(1.0f, 1.0f);
-	glVertex2f(-1.0f, 1.0f);
-	glEnd();
+	auto fullScreen = []() {
+		glBegin(GL_QUADS);
+		glVertex2f(-1.0f, -1.0f);
+		glVertex2f(1.0f, -1.0f);
+		glVertex2f(1.0f, 1.0f);
+		glVertex2f(-1.0f, 1.0f);
+		glEnd();
+	};
+	if (fxaa) {
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		glfn.glUseProgram(gFxaaProg);
+		glfn.glUniform1i(gLocFxaaTex, 7);
+		glfn.glUniform2f(gLocFxaaRcp, 1.0f / (float)w, 1.0f / (float)h);
+		glfn.glUniform2f(gLocFxaaOrigin, (float)x, (float)y);
+		fullScreen();
+	}
+	if (sharpen) {
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		glfn.glUseProgram(gSharpProg);
+		glfn.glUniform1i(gLocSharpTex, 7);
+		glfn.glUniform2f(gLocSharpRcp, 1.0f / (float)w, 1.0f / (float)h);
+		glfn.glUniform2f(gLocSharpOrigin, (float)x, (float)y);
+		glfn.glUniform1f(gLocSharpAmount, (std::min)(gSharpen, 1.0f));
+		fullScreen();
+	}
 
 	glfn.glUseProgram((GLuint)prevProgram);
 	glfn.glBindVertexArray((GLuint)prevVao);
@@ -5560,7 +5622,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	if (gFxaa && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -5968,6 +6030,14 @@ static const char* __cdecl cmdSetFxaa(void*, int, int argc, const char** argv) {
 	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
 	gFxaa = v != 0;
 	print("TangerineTrees: FXAA = %s", gFxaa ? "on" : "off");
+	return "True";
+}
+
+static const char* __cdecl cmdSetSharpen(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gSharpen = v;
+	print("TangerineTrees: sharpening = %s", std::to_string(lroundf(v * 100.0f)).c_str());
 	return "True";
 }
 
@@ -6458,6 +6528,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "atmofog") v = gAtmoFog;
 	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
 	else if (key == "fxaa") v = gFxaa ? 1.0f : 0.0f;
+	else if (key == "sharpen") v = gSharpen;
 	else if (key == "antitile") v = gAntiTile ? 1.0f : 0.0f;
 	else if (key == "buildingnormals") v = gBldNormals ? 1.0f : 0.0f;
 	else if (key == "terraindrop") v = gTerrainDrop;
@@ -6512,6 +6583,7 @@ static void resetToDefaults() {
 	gAlpha = 0.55f;
 	gMist = true;
 	gFxaa = true;
+	gSharpen = 0.3f;
 	gAntiTile = true;
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
@@ -6594,6 +6666,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	if (tryFloat("aniso", gAniso, 1.0f, 16.0f)) gAnisoDirty = true;
 	tryFloat("detail", gDetailStrength, 0.0f, 2.0f);
 	tryFloat("terraindrop", gTerrainDrop, 0.0f, 0.5f);
+	tryFloat("sharpen", gSharpen, 0.0f, 1.0f);
 	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
@@ -6698,6 +6771,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
+	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.2f\n", gSharpen);
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
@@ -6845,6 +6919,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetFxaa", cmdSetFxaa, 0);
 	addCommand(console, 0, "TangerineTrees::SetAntiTile", cmdSetAntiTile, 0);
 	addCommand(console, 0, "TangerineTrees::SetTerrainDrop", cmdSetTerrainDrop, 0);
+	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
