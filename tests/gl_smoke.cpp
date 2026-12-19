@@ -939,6 +939,59 @@ static void testOpenGL() {
 		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
 		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
 
+		// Sun-facing relief: a wall facing the camera (identity camera, so world = eye), u running across it, height
+		// rising along u at full slope, under a white lightmap. The map's sun comes in through the planet globals. The
+		// relief normal leans 45 degrees towards -u: lit from the -u side the wall gains 0.293 from the sun and loses
+		// 0.146 from the sky (x1.146); lit from the +u side it faces away (x0.5, the floor). With u running the other way
+		// across the wall the two swap, so the slope follows the texture, not the screen. SetBuildingNormals(0) keeps the
+		// top-left light: x1.5 whatever the sun (200 x 1.5 clips at 255).
+		{
+			static float testShadowDir[3];
+			static char testShadows = 1;
+			gPlanetShadowDir = testShadowDir;
+			gPlanetShadows = &testShadows;
+			const unsigned char uphillU[4] = { 255, 128, 0, 0 }, white[4] = { 255, 255, 255, 255 };
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, uphillU);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+			const float id[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+			memcpy(gViewRot, id, sizeof(id));
+			// Pixel (32, 64) of the wall, lit by a sun from direction sunX (-1 or +1 along x) and 45 degrees up.
+			auto shadeAt = [&](float sunX, bool uAlongX) {
+				const float s = 0.70710678f;
+				testShadowDir[0] = -sunX * s; testShadowDir[1] = 0.0f; testShadowDir[2] = -s; // away from the sun
+				QueryPerformanceCounter(&gViewTick);
+				fog[0] = 1000.0f; fog[1] = 2000.0f;
+				if (!beginStructureFog(surf, st, true, true)) return -1.0f;
+				glDisableClientState(GL_VERTEX_ARRAY);
+				glBegin(GL_QUADS);
+				for (int i = 0; i < 4; ++i) {
+					glTexCoord2f(uAlongX ? verts[i][0] / 64.0f : 1.0f - verts[i][0] / 64.0f, verts[i][1] / 64.0f);
+					glVertex3f(verts[i][0], verts[i][1], verts[i][2]);
+				}
+				glEnd();
+				glEnableClientState(GL_VERTEX_ARRAY);
+				endStructureFog(st);
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+				return px[(64 * 128 + 32) * 4] / (float)swapped[0];
+			};
+			const float fromMinusU = shadeAt(-1.0f, true), fromPlusU = shadeAt(1.0f, true);
+			const float flippedMinus = shadeAt(-1.0f, false), flippedPlus = shadeAt(1.0f, false);
+			gBldNormals = false;
+			const float topLeft = shadeAt(1.0f, true);
+			gBldNormals = true;
+			gViewTick.QuadPart = 0; // the tests after this one light relief from the top left
+			printf("  sun-facing relief: sun from -u x%.3f, from +u x%.3f; u reversed x%.3f, x%.3f; top-left light x%.3f\n",
+				fromMinusU, fromPlusU, flippedMinus, flippedPlus, topLeft);
+			check(fabsf(fromMinusU - 1.146f) < 0.02f && fabsf(fromPlusU - 0.5f) < 0.02f &&
+				fabsf(flippedMinus - 0.5f) < 0.02f && fabsf(flippedPlus - 1.146f) < 0.02f && fabsf(topLeft - 255.0f / 200.0f) < 0.01f &&
+				glGetError() == GL_NO_ERROR,
+				"Building relief: lit by the map's sun through the wall's own normal, following the texture's direction");
+		}
+
 		// Anti-tiling: a 2x2 swapped texture repeated 4x4 times over the quad, listed with its lines locked both ways
 		// and every turn allowed, turns some repeats; switched off it draws exactly as before.
 		{
